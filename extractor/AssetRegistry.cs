@@ -996,7 +996,7 @@ public sealed class AssetRegistry
             entry.LayerBColor = [Math.Clamp(gOv.R * cGain, 0.35f, 1.90f), Math.Clamp(gOv.G * cGain, 0.35f, 1.90f), Math.Clamp(gOv.B * cGain * 0.97f, 0.32f, 1.85f), Math.Clamp(uvMulti * gTile, 0.1f, 20f)];
 
             float bTile = allScalars.TryGetValue("B_TilingValue", out var btv2) && btv2 > 0.05f ? btv2 : 1.0f;
-            // B_Albedo is dark structural steel (T_DY_Metal_Base_D sRGB 32..33) — gunmetal architectural steel matching Vulnona!
+            // B_Albedo is dark structural steel (T_DY_Metal_Base_D sRGB 32..33): gunmetal architectural steel matching Vulnona!
             entry.LayerCColor = [1.80f, 1.80f, 1.85f, Math.Clamp(uvMulti * bTile, 0.1f, 20f)];
         }
         else if (isBuildingsMaster)

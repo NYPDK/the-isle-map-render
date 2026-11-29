@@ -1271,7 +1271,7 @@ impl RtScene {
                         }
                     }
 
-                    // Mark opaque unless default material uses opacity (OR any override might — foliage meshes use foliage mats).
+                    // Mark opaque unless default material uses opacity (or any override might, e.g. foliage meshes using foliage mats).
                     // Note: opaque meshes get hardware-accelerated zero-shader intersection!
                     let is_masked = mat_entry.map(|me| me.use_opacity).unwrap_or(false);
                     let geom_flags = if is_masked {

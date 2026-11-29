@@ -259,7 +259,7 @@ impl ViewerApp {
 
     fn init_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let title = format!(
-            "The Isle Map Viewer — {} ({:.2} cm/px, {}x{})",
+            "The Isle Map Viewer - {} ({:.2} cm/px, {}x{})",
             self.source.map_name,
             self.source.cm_per_pixel,
             self.source.total_width,

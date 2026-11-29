@@ -337,7 +337,7 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
     let v = vec3<f32>(0.0, 0.0, 1.0);
     let h_vec = normalize(l + v);
 
-    // Neutral smoky architectural glass (Dome skylights over interior jungle — matches Vulnona!)
+    // Neutral smoky architectural glass (Dome skylights over interior jungle, matching Vulnona!)
     if (is_glass) {
         let g_tex = textureSampleGrad(mat_base_tex, mat_sampler, uv, uv_dx, uv_dy);
         let n = normalize(in.world_normal);

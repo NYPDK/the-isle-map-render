@@ -1,12 +1,12 @@
 # The Isle Map Render
 
-A pure-C# and pure-Rust pipeline for turning **The Isle (Evrima — Gateway, UE 5.6)** game files into a seamless, hardware ray-traced **`153,600 × 153,600` px (`23.6` gigapixel, `7.94 cm/px`)** orthographic satellite map pyramid (`z0`–`z7`) and exploring it in a native Vulkan desktop viewer.
+A pure-C# and pure-Rust pipeline for turning **The Isle (Evrima: Gateway, UE 5.6)** game files into a seamless, hardware ray-traced **`153,600 × 153,600` px (`23.6` gigapixel, `7.94 cm/px`)** orthographic satellite map pyramid (`z0`–`z7`) and exploring it in a native Vulkan desktop viewer.
 
 ## How It Works
 
-1. **Extractor (`extractor/` — C# / .NET 10):** Reads Unreal Engine 5.6 `.pak`/`.utoc`/`.ucas` archives directly via [CUE4Parse](https://github.com/FabianFG/CUE4Parse) (no native Windows DLLs required). Exports the stitched `8129 × 8129` landscape heightmap/weightmaps, all World Partition gameplay cells (skipping HLOD proxies), meshes, road/river splines, PBR materials, textures, and lossless `ULandscapeGrassType` density maps (`grass_field.bin`).
-2. **Renderer (`renderer/` — Rust / Vulkan):** Renders the map top-down with a zero-distortion orthographic camera across a `75 × 75` grid of `2048 × 2048` tiles (`z7`) and automatically generates upper zoom levels (`z6`–`z0`) plus `overview.png`. Uses `4×` MSAA G-buffers, hardware Vulkan ray tracing (`VK_KHR_ray_query`) for 8-ray soft area-sun shadows and 16-ray 1-bounce colored diffuse GI, a 4-pass seamless À-Trous denoiser (`32 px` guard band), UE5 ACES Filmic tonemapping, bathymetric tropical water, terrain-conformed road splines, and pure-Rust JPEG XL compression (`~4 GB` total on disk).
-3. **Viewer (`viewer/` — Rust / Vulkan):** Native desktop slippy-tile viewer (`winit` + `wgpu` + `egui`) that streams JPEG XL tiles asynchronously into a bounded VRAM cache with smooth kinetic panning/zooming, landmark fly-to presets, an interactive minimap, coordinate grid, and distance/bearing ruler.
+1. **Extractor (`extractor/`, C# / .NET 10):** Reads Unreal Engine 5.6 `.pak`/`.utoc`/`.ucas` archives directly via [CUE4Parse](https://github.com/FabianFG/CUE4Parse) (no native Windows DLLs required). Exports the stitched `8129 × 8129` landscape heightmap/weightmaps, all World Partition gameplay cells (skipping HLOD proxies), meshes, road/river splines, PBR materials, textures, and lossless `ULandscapeGrassType` density maps (`grass_field.bin`).
+2. **Renderer (`renderer/`, Rust / Vulkan):** Renders the map top-down with a zero-distortion orthographic camera across a `75 × 75` grid of `2048 × 2048` tiles (`z7`) and automatically generates upper zoom levels (`z6`–`z0`) plus `overview.png`. Uses `4×` MSAA G-buffers, hardware Vulkan ray tracing (`VK_KHR_ray_query`) for 8-ray soft area-sun shadows and 16-ray 1-bounce colored diffuse GI, a 4-pass seamless À-Trous denoiser (`32 px` guard band), UE5 ACES Filmic tonemapping, bathymetric tropical water, terrain-conformed road splines, and pure-Rust JPEG XL compression (`~4 GB` total on disk).
+3. **Viewer (`viewer/`, Rust / Vulkan):** Native desktop slippy-tile viewer (`winit` + `wgpu` + `egui`) that streams JPEG XL tiles asynchronously into a bounded VRAM cache with smooth kinetic panning/zooming, landmark fly-to presets, an interactive minimap, coordinate grid, and distance/bearing ruler.
 
 ## Prerequisites
 
@@ -37,7 +37,7 @@ cp MapAES/keys_and_mappings.example.json MapAES/keys_and_mappings.json
 
 ## Usage
 
-### Stage 1 — Extract Scene
+### Stage 1: Extract Scene
 ```bash
 # List available maps
 dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- list-maps
@@ -46,7 +46,7 @@ dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- list-maps
 dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- extract --out extracted/gateway
 ```
 
-### Stage 2 — Render Tile Pyramid
+### Stage 2: Render Tile Pyramid
 ```bash
 cargo build --release --manifest-path renderer/Cargo.toml
 
@@ -63,7 +63,7 @@ cargo build --release --manifest-path renderer/Cargo.toml
 
 Useful flags: `--resume` (skip already-rendered tiles), `--build-pyramid` (rebuild `z6`–`z0` + `overview.png` from existing leaf tiles), `--tiles "x0,y0..x1,y1"` (render a subset), `--no-rt` (raster fallback without hardware ray tracing).
 
-### Stage 3 — Explore in the Viewer
+### Stage 3: Explore in the Viewer
 ```bash
 cargo build --release --manifest-path viewer/Cargo.toml
 ./viewer/target/release/isle-map-viewer output/gateway_z7

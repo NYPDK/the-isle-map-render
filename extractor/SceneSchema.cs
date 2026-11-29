@@ -50,8 +50,8 @@ public enum OrmLayoutKind : byte
     MRO = 6, // R=Metal, G=Rough, B=AO
     SRM = 7, // R=Spec, G=Rough, B=Metal
     HRM = 8, // R=Height, G=Rough, B=Metal
-    MRH = 9, // R=Metal, G=Rough, B=Height (AO=1) — The Isle M_Buildings_Master / M_Props_Master
-    SHR = 10, // R=Spec, G=Height, B=Rough (AO=1, Metal=0) — The Isle M_MasterRock / T_*_SHR
+    MRH = 9, // R=Metal, G=Rough, B=Height (AO=1): The Isle M_Buildings_Master / M_Props_Master
+    SHR = 10, // R=Spec, G=Height, B=Rough (AO=1, Metal=0): The Isle M_MasterRock / T_*_SHR
     MRS = 11, // R=Metal, G=Rough, B=Spec (AO=1)
 }
 

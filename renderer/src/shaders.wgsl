@@ -791,7 +791,7 @@ struct HexLattice {
 };
 
 fn compute_hex_lattice(p: vec2<f32>) -> HexLattice {
-    // Simplex triangular lattice (dual of hexagonal tiling — eliminates all rectangular/fixed-grid repetition!)
+    // Simplex triangular lattice (dual of hexagonal tiling; eliminates all rectangular/fixed-grid repetition!)
     let sk = vec2<f32>(p.x + p.y * -0.57735027, p.y * 1.15470054);
     let cell = floor(sk);
     let f = fract(sk);
@@ -1032,7 +1032,7 @@ fn eval_landscape_surface(in: LsVertOut) -> LandscapeSurface {
         accum_rough = mix(accum_rough, ls_uni.cliff_tint_rough.w, cliff_mask);
     }
 
-    // UE5 MF_Sand_Island wet shoreline ONLY on Sand up to OceanWetnessOffsetTop (+75 cm) — NEVER wet Southern Swamp grass/dirt!
+    // UE5 MF_Sand_Island wet shoreline ONLY on Sand up to OceanWetnessOffsetTop (+75 cm); NEVER wet Southern Swamp grass/dirt!
     let ocean_h = ls_uni.cliff_tile_wet.y;
     let wet_top = clamp(ls_uni.cliff_tile_wet.z, 55.0, 95.0);
     let raw_wet = 1.0 - smoothstep(ocean_h - 33.0, ocean_h + wet_top, in.world_pos.z);
@@ -1088,7 +1088,7 @@ fn fs_landscape_bake_albedo(in: LsVertOut) -> @location(0) vec4<f32> {
 @group(2) @binding(0) var scene_color_tex: texture_2d<f32>;
 @group(2) @binding(1) var scene_sampler: sampler;
 
-// Organic domain-warped multi-octave aerial wave height (ZERO periodic sine stripes — true satellite ocean swells!)
+// Organic domain-warped multi-octave aerial wave height (ZERO periodic sine stripes, true satellite ocean swells!)
 fn organic_wave_octave(p: vec2<f32>, cs: vec2<f32>, freq: f32, stretch: f32, seed: vec2<f32>) -> f32 {
     let q = rot2(p, cs);
     let qs = vec2<f32>(q.x * freq, q.y * freq / stretch) + seed;
@@ -1277,7 +1277,7 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
 
     let is_tidal_river = (water_kind == 4u) && (abs(in.world_pos.z - cam.water_params.x) < 90.0) && (in.world_pos.x < 40000.0);
 
-    // Default: Ocean (kind == 1) — crystal-clear tropical reef shallows -> rich coastal marine teal -> deep pelagic sapphire-navy!
+    // Default: Ocean (kind == 1): crystal-clear tropical reef shallows -> rich coastal marine teal -> deep pelagic sapphire-navy!
     var shallow_tint = vec3<f32>(0.014, 0.068, 0.066);
     var mid_color    = vec3<f32>(0.0045, 0.024, 0.048);
     var deep_color   = vec3<f32>(0.0018, 0.0108, 0.035);

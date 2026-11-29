@@ -81,7 +81,7 @@ fn world_pixel_seed(gpx: i32, gpy: i32) -> u32 {
 }
 
 // World-space deterministic Interleaved Gradient / Blue-Noise dither (high-frequency spectral error
-// that the À-Trous denoiser eliminates cleanly in 1-2 passes — 100% identical across tile seams!)
+// that the À-Trous denoiser eliminates cleanly in 1-2 passes (100% identical across tile seams!)
 fn ign_hash(gx: i32, gy: i32, salt: f32) -> f32 {
     // Wrap modulo 4096 in integer space first so float32 precision never degrades across 300k px maps!
     let fx = f32(((gx % 4096) + 4096) % 4096) + salt * 5.588238;

@@ -6,7 +6,7 @@ use std::path::Path;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
-    /// Pure-Rust JPEG XL (VarDCT lossy — best visual fidelity per byte & fast parallel encode!)
+    /// Pure-Rust JPEG XL (VarDCT lossy: best visual fidelity per byte & fast parallel encode!)
     Jxl,
     /// Pure-Rust AVIF (rav1e)
     Avif,
