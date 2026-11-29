@@ -1,25 +1,37 @@
-# Extracted game assets, rendered tile pyramids & scratch outputs
+# Extracted game assets, collision data, navmeshes, renders & scratch outputs
 extracted/
 output/
 scratch/
+navmesh.bin
+navmesh.obj
+navmesh_preview.png
+snapshot_*.png
+*.jxl
 
-# Local game paths, AES keys & UE5 mappings (keep example template only)
+# Local game paths, AES keys & UE5 game/mapping files (keep example template only)
 MapAES/*
 !MapAES/keys_and_mappings.example.json
+keys_and_mappings.json
 aes_key.txt
 *.usmap
 *.pak
 *.utoc
 *.ucas
+*.uasset
+*.umap
+*.uexp
+*.ubulk
 
 # External upstream CUE4Parse clone
 vendor/
 
-# Build artifacts
+# Build artifacts (.NET & Rust)
 extractor/bin/
 extractor/obj/
 renderer/target/
 viewer/target/
+navmesh/target/
+*.pdb
 
 # OS, editor & temporary files
 .vs/
@@ -28,5 +40,7 @@ viewer/target/
 *.user
 *.suo
 *.tmp
+*.log
+*.rs.bk
 .DS_Store
 Thumbs.db

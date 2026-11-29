@@ -11,6 +11,7 @@ crossbeam-channel = "0.5"
 egui = "0.31"
 egui-wgpu = { version = "0.31", features = ["winit"] }
 egui-winit = "0.31"
+isle-navmesh = { path = "../navmesh" }
 jxl-oxide = "0.11"
 png = "0.17"
 pollster = "0.4"

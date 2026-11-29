@@ -1,12 +1,14 @@
 #![allow(dead_code)]
 
 mod map_source;
+mod nav_overlay;
 mod tile_cache;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use clap::Parser;
 use map_source::{GATEWAY_LANDMARKS, Landmark, MapLayout, MapSource, decode_rgba8};
+use nav_overlay::{NavOverlayState, RoutePickSlot, area_label};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +40,10 @@ struct Cli {
     /// Background JXL/PNG decode worker threads
     #[arg(long, default_value_t = 6)]
     decode_threads: usize,
+
+    /// Optional path to navmesh.bin (auto-detected in output/gateway_navmesh/navmesh.bin if omitted)
+    #[arg(long)]
+    navmesh: Option<PathBuf>,
 }
 
 #[repr(C)]
@@ -220,6 +226,7 @@ struct ViewerApp {
     ruler_mode: bool,
     ruler_a: Option<(f64, f64)>,
     ruler_b: Option<(f64, f64)>,
+    nav: NavOverlayState,
     pending_snapshot: bool,
     status_toast: Option<(String, Instant)>,
 
@@ -229,9 +236,18 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
-    fn new(source: MapSource, cache_mb: u64, decode_threads: usize) -> Self {
+    fn new(
+        source: MapSource,
+        cache_mb: u64,
+        decode_threads: usize,
+        navmesh_path: Option<PathBuf>,
+    ) -> Self {
         let cam = Camera::fit_full(source.total_width, source.total_height, 1600, 960);
         let now = Instant::now();
+        let resolved_nav = NavOverlayState::auto_detect_navmesh(&source.root, navmesh_path);
+        if let Some(ref p) = resolved_nav {
+            println!("[Viewer] Loading NavMesh in background: {}", p.display());
+        }
         Self {
             source,
             cache_mb,
@@ -249,6 +265,7 @@ impl ViewerApp {
             ruler_mode: false,
             ruler_a: None,
             ruler_b: None,
+            nav: NavOverlayState::new(resolved_nav),
             pending_snapshot: false,
             status_toast: None,
             last_frame: now,
@@ -753,7 +770,10 @@ impl ViewerApp {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Build sleek egui HUD + optional coordinate grid + distance ruler + mini-map
+        // Poll background NavMesh loader & route calculation worker
+        let nav_changed = self.nav.poll(&gpu.egui_ctx);
+
+        // Build sleek egui HUD + optional NavMesh overlay + route planner + coordinate grid + ruler + mini-map
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let (res_tiles, cache_mb_used, inflight) = gpu.cache.stats();
         let screen_cm_per_px = self.source.cm_per_pixel as f64 / self.cam.zoom;
@@ -765,6 +785,11 @@ impl ViewerApp {
             win_h as f64,
         );
         let (cur_wx_cm, cur_wy_cm) = self.source.map_px_to_world_cm(cur_mx, cur_my);
+        let cursor_nav_area = self.nav.sample_area_at_world(
+            cur_wx_cm as f32,
+            cur_wy_cm as f32,
+            screen_cm_per_px <= 260.0,
+        );
 
         let mut want_fly: Option<&'static Landmark> = None;
         let mut want_minimap_jump: Option<(f64, f64)> = None;
@@ -773,10 +798,39 @@ impl ViewerApp {
         let mut want_snapshot = false;
 
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
+            // 0. Optional NavMesh walkability overlay (drawn right over the map tiles)
+            if self.nav.show_navmesh {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                self.nav.draw_navmesh_overlay(
+                    &painter,
+                    &self.source,
+                    &self.cam,
+                    win_w as f64,
+                    win_h as f64,
+                    scale_factor as f64,
+                );
+            }
+
             // 1. Optional adaptive world-meter coordinate grid overlay
             if self.show_grid {
                 let painter = ctx.layer_painter(egui::LayerId::background());
                 draw_coord_grid(
+                    &painter,
+                    &self.source,
+                    &self.cam,
+                    win_w as f64,
+                    win_h as f64,
+                    scale_factor as f64,
+                );
+            }
+
+            // 1b. Point-to-point NavMesh route polyline & A/B pins (stays visible even if HUD is hidden)
+            if self.nav.has_route_or_pins() {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Middle,
+                    egui::Id::new("route_layer"),
+                ));
+                self.nav.draw_route_overlay(
                     &painter,
                     &self.source,
                     &self.cam,
@@ -854,6 +908,35 @@ impl ViewerApp {
                                     self.ruler_mode = false;
                                 } else {
                                     self.ruler_mode = true;
+                                    self.nav.pick_slot = None;
+                                }
+                            }
+                            let nav_label = if self.nav.loading {
+                                "NavMesh..."
+                            } else {
+                                "NavMesh [N]"
+                            };
+                            if ui
+                                .selectable_label(self.nav.show_navmesh, nav_label)
+                                .on_hover_text("Toggle Worst-Dino NavMesh walkability overlay (N)")
+                                .clicked()
+                            {
+                                self.nav.show_navmesh = !self.nav.show_navmesh;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.nav.show_route_panel || self.nav.has_route_or_pins(),
+                                    "Route [P]",
+                                )
+                                .on_hover_text("Point-to-point NavMesh route planner with water preferences (P)")
+                                .clicked()
+                            {
+                                self.nav.show_route_panel = !self.nav.show_route_panel;
+                                if self.nav.show_route_panel && self.nav.start_world.is_none() {
+                                    self.nav.pick_slot = Some(RoutePickSlot::Start);
+                                    self.ruler_mode = false;
+                                } else if !self.nav.show_route_panel {
+                                    self.nav.pick_slot = None;
                                 }
                             }
                             if ui.button("Reset [R]").clicked() {
@@ -874,6 +957,9 @@ impl ViewerApp {
                         });
                     });
                 });
+
+            // Floating NavMesh Legend & Point-to-Point Route Planner panel
+            self.nav.draw_panel(ctx, panel_frame);
 
             // Top-right Landmark quick-jump bar
             egui::Area::new(egui::Id::new("landmarks_hud"))
@@ -900,9 +986,12 @@ impl ViewerApp {
                         let gy = (cur_my / self.source.total_height as f64) * 1000.0;
                         let t_x = (cur_mx / tile_span).floor() as i64;
                         let t_y = (cur_my / tile_span).floor() as i64;
+                        let nav_suffix = cursor_nav_area
+                            .map(|a| format!("  |  Nav: {}", area_label(a)))
+                            .unwrap_or_default();
                         ui.label(
                             egui::RichText::new(format!(
-                                "World: ({:+.0} m, {:+.0} m)  |  Grid: ({:.1}, {:.1})  |  Tile z{target_z}: ({t_x}, {t_y})  |  Drag=Pan  Scroll=Zoom  Right-Click=Ruler",
+                                "World: ({:+.0} m, {:+.0} m)  |  Grid: ({:.1}, {:.1})  |  Tile z{target_z}: ({t_x}, {t_y}){nav_suffix}  |  Shift+Click=Route  Right-Click=Ruler",
                                 cur_wx_cm * 0.01,
                                 cur_wy_cm * 0.01,
                                 gx,
@@ -937,6 +1026,11 @@ impl ViewerApp {
                                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                                 egui::Color32::WHITE,
                             );
+
+                            // Overlay active route preview on mini-map
+                            if self.nav.has_route_or_pins() {
+                                self.nav.draw_route_on_minimap(ui.painter(), rect, &self.source);
+                            }
 
                             // Draw live viewport rectangle on mini-map
                             let u0 = (vis_x0 / self.source.total_width as f64).clamp(0.0, 1.0) as f32;
@@ -1160,8 +1254,16 @@ impl ViewerApp {
             });
         }
 
-        // Request next redraw immediately while animating, loading tiles, or fading!
-        if cam_animating || kb_moved || any_uploaded || any_fading || inflight > 0 || self.dragging {
+        // Request next redraw immediately while animating, loading tiles, or running NavMesh background work!
+        if cam_animating
+            || kb_moved
+            || any_uploaded
+            || any_fading
+            || inflight > 0
+            || self.dragging
+            || nav_changed
+            || self.nav.is_busy()
+        {
             gpu.window.request_redraw();
         }
     }
@@ -1235,6 +1337,21 @@ impl ApplicationHandler for ViewerApp {
                 }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
+                        let shift_held = self.keys_held.contains(&KeyCode::ShiftLeft)
+                            || self.keys_held.contains(&KeyCode::ShiftRight);
+                        if self.nav.pick_slot.is_some() || shift_held {
+                            let mpt = self.cam.screen_to_map(
+                                self.cursor_px.0,
+                                self.cursor_px.1,
+                                win_w as f64,
+                                win_h as f64,
+                            );
+                            let (wx, wy) = self.source.map_px_to_world_cm(mpt.0, mpt.1);
+                            self.nav.set_point_from_click(wx as f32, wy as f32);
+                            self.ruler_mode = false;
+                            gpu.window.request_redraw();
+                            return;
+                        }
                         if self.ruler_mode {
                             let mpt = self.cam.screen_to_map(
                                 self.cursor_px.0,
@@ -1328,16 +1445,30 @@ impl ApplicationHandler for ViewerApp {
                     if !event.repeat {
                         match code {
                             KeyCode::Escape => {
-                                if self.ruler_a.is_some() || self.ruler_mode {
+                                if self.nav.pick_slot.is_some() {
+                                    self.nav.pick_slot = None;
+                                } else if self.ruler_a.is_some() || self.ruler_mode {
                                     self.ruler_a = None;
                                     self.ruler_b = None;
                                     self.ruler_mode = false;
+                                } else if self.nav.has_route_or_pins() {
+                                    self.nav.clear_route();
                                 } else {
                                     event_loop.exit();
                                 }
                             }
                             KeyCode::KeyH | KeyCode::Tab => self.show_hud = !self.show_hud,
                             KeyCode::KeyG => self.show_grid = !self.show_grid,
+                            KeyCode::KeyN => self.nav.show_navmesh = !self.nav.show_navmesh,
+                            KeyCode::KeyP => {
+                                self.nav.show_route_panel = !self.nav.show_route_panel;
+                                if self.nav.show_route_panel && self.nav.start_world.is_none() {
+                                    self.nav.pick_slot = Some(RoutePickSlot::Start);
+                                    self.ruler_mode = false;
+                                } else if !self.nav.show_route_panel {
+                                    self.nav.pick_slot = None;
+                                }
+                            }
                             KeyCode::KeyM => {
                                 if self.ruler_a.is_some() {
                                     self.ruler_a = None;
@@ -1345,6 +1476,7 @@ impl ApplicationHandler for ViewerApp {
                                     self.ruler_mode = false;
                                 } else {
                                     self.ruler_mode = true;
+                                    self.nav.pick_slot = None;
                                 }
                             }
                             KeyCode::KeyR | KeyCode::Home => {
@@ -1385,7 +1517,11 @@ impl ApplicationHandler for ViewerApp {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(gpu) = self.gpu.as_ref() {
             let (_, _, inflight) = gpu.cache.stats();
-            if inflight > 0 || self.cam.fly_target.is_some() || !self.keys_held.is_empty() {
+            if inflight > 0
+                || self.cam.fly_target.is_some()
+                || !self.keys_held.is_empty()
+                || self.nav.is_busy()
+            {
                 gpu.window.request_redraw();
             }
         }
@@ -1580,7 +1716,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = ViewerApp::new(source, cli.cache_mb, cli.decode_threads);
+    let mut app = ViewerApp::new(source, cli.cache_mb, cli.decode_threads, cli.navmesh);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -1628,5 +1764,39 @@ mod tests {
             .expect("z0 uniform should be visible");
         assert!(uni.ndc_rect[2] > 0.0 && uni.ndc_rect[3] > 0.0);
         assert_eq!(uni.params[0], 1.0);
+
+        // Verify world <-> map pixel exact inverse mapping
+        let (wx, wy) = src.map_px_to_world_cm(73_421.5, 91_204.25);
+        let (px, py) = src.world_cm_to_map_px(wx, wy);
+        assert!((px - 73_421.5).abs() < 1e-6);
+        assert!((py - 91_204.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn auto_detects_and_routes_gateway_navmesh_if_present() {
+        let map_dir = std::path::Path::new("../output/gateway_z7");
+        let nav_path = NavOverlayState::auto_detect_navmesh(map_dir, None);
+        let Some(p) = nav_path else {
+            return;
+        };
+        let nav = isle_navmesh::NavMesh::load(&p).expect("NavMesh::load failed");
+        assert!(nav.polys.len() > 100_000);
+        assert!((nav.header.max_slope_deg - 44.77).abs() < 0.05);
+
+        // Verify Waterfalls -> SW Compound obeys AvoidWater <= Normal <= FollowWater water fractions
+        let start = [347_472.0f32, -168_249.0];
+        let goal = [-359_664.0f32, 298_704.0];
+        let mut scratch = isle_navmesh::PathfinderScratch::new(nav.polys.len());
+        let avoid = nav
+            .find_route_with_scratch(start, goal, isle_navmesh::WaterMode::AvoidWater, &mut scratch)
+            .expect("AvoidWater route failed");
+        let normal = nav
+            .find_route_with_scratch(start, goal, isle_navmesh::WaterMode::Normal, &mut scratch)
+            .expect("Normal route failed");
+        let follow = nav
+            .find_route_with_scratch(start, goal, isle_navmesh::WaterMode::FollowWater, &mut scratch)
+            .expect("FollowWater route failed");
+        assert!(avoid.water_fraction() <= normal.water_fraction() + 0.01);
+        assert!(follow.water_fraction() > 0.70, "FollowWater should heavily prefer rivers/coast");
     }
 }

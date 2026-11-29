@@ -262,6 +262,14 @@ impl MapSource {
         (wx, wy)
     }
 
+    pub fn world_cm_to_map_px(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let span_x = (self.world_max[0] - self.world_min[0]).max(1.0) as f64;
+        let span_y = (self.world_max[1] - self.world_min[1]).max(1.0) as f64;
+        let px = ((wx - self.world_min[0] as f64) / span_x) * self.total_width as f64;
+        let py = ((wy - self.world_min[1] as f64) / span_y) * self.total_height as f64;
+        (px, py)
+    }
+
     pub fn world_span_meters(&self) -> f64 {
         (self.world_max[0] - self.world_min[0]) as f64 * 0.01
     }

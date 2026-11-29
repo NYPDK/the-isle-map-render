@@ -1123,6 +1123,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "isle-navmesh",
  "jxl-oxide",
  "png 0.17.16",
  "pollster",
@@ -1130,6 +1131,20 @@ dependencies = [
  "serde_json",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "isle-navmesh"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "clap",
+ "memmap2",
+ "png 0.17.16",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

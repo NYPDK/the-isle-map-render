@@ -1486,7 +1486,7 @@ public sealed class AssetRegistry
         bw.Write(MemoryMarshal.AsBytes(indices.AsSpan()));
     }
 
-    private static FTransform CalcSliceTransform(
+    internal static FTransform CalcSliceTransform(
         FSplineMeshParams p,
         ESplineMeshAxis forwardAxis,
         FVector splineUpDir,
@@ -1539,7 +1539,7 @@ public sealed class AssetRegistry
         return tf;
     }
 
-    private static ESplineMeshAxis ResolveSplineForwardAxis(USplineMeshComponent comp)
+    internal static ESplineMeshAxis ResolveSplineForwardAxis(USplineMeshComponent comp)
     {
         UObject? cur = comp;
         for (int i = 0; i < 6 && cur != null; i++)
@@ -1550,7 +1550,7 @@ public sealed class AssetRegistry
         return ESplineMeshAxis.X;
     }
 
-    private static FVector ResolveSplineUpDir(USplineMeshComponent comp)
+    internal static FVector ResolveSplineUpDir(USplineMeshComponent comp)
     {
         UObject? cur = comp;
         for (int i = 0; i < 6 && cur != null; i++)
@@ -1561,7 +1561,7 @@ public sealed class AssetRegistry
         return new FVector(0, 0, 1);
     }
 
-    private static float ResolveSplineFloat(USplineMeshComponent comp, string prop, float def)
+    internal static float ResolveSplineFloat(USplineMeshComponent comp, string prop, float def)
     {
         UObject? cur = comp;
         for (int i = 0; i < 6 && cur != null; i++)
@@ -1572,7 +1572,7 @@ public sealed class AssetRegistry
         return def;
     }
 
-    private static bool ResolveSplineBool(USplineMeshComponent comp, string prop, bool def)
+    internal static bool ResolveSplineBool(USplineMeshComponent comp, string prop, bool def)
     {
         UObject? cur = comp;
         for (int i = 0; i < 6 && cur != null; i++)

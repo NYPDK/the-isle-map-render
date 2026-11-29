@@ -1,0 +1,149 @@
+pub mod builder;
+pub mod collision_scene;
+pub mod format;
+pub mod pathfinder;
+
+pub use builder::build_navmesh;
+pub use collision_scene::CollisionScene;
+pub use format::{
+    INVALID_POLY, NAVMESH_MAGIC, NAVMESH_VERSION, NavArea, NavMesh, NavMeshConfig, NavMeshHeader,
+    NavMeshStats, NavPoly, NavPortal, NavTileIndex, WaterMode,
+};
+pub use pathfinder::{PathfinderScratch, RoutePoint, RouteResult};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::build_synthetic_navmesh;
+
+    fn add_quad(
+        tris: &mut Vec<([f32; 3], [f32; 3], [f32; 3], u8, f32)>,
+        p00: [f32; 3],
+        p10: [f32; 3],
+        p11: [f32; 3],
+        p01: [f32; 3],
+    ) {
+        // Right-handed +Z up winding: (p10-p00) x (p01-p00) points +Z
+        tris.push((p00, p10, p01, 0, 0.0));
+        tris.push((p10, p11, p01, 0, 0.0));
+    }
+
+    fn test_cfg() -> NavMeshConfig {
+        NavMeshConfig {
+            tile_cells: 64,
+            border_cells: 4,
+            ..NavMeshConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_slope_limit_44_vs_47_deg() {
+        let cfg = test_cfg();
+        let w = cfg.tile_cells as f32 * cfg.cell_size_cm; // 3200 cm
+
+        // Case 1: 42 deg ramp (below 44.77 deg worst-dino limit) -> MUST be traversable
+        let mut tris_ok = Vec::new();
+        let rise_42 = 600.0 * 42.0f32.to_radians().tan();
+        add_quad(&mut tris_ok, [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [1000.0, w, 0.0], [0.0, w, 0.0]);
+        add_quad(&mut tris_ok, [1000.0, 0.0, 0.0], [1600.0, 0.0, rise_42], [1600.0, w, rise_42], [1000.0, w, 0.0]);
+        add_quad(&mut tris_ok, [1600.0, 0.0, rise_42], [w, 0.0, rise_42], [w, w, rise_42], [1600.0, w, rise_42]);
+        let nav_ok = build_synthetic_navmesh(&tris_ok, &[], w, -1e9, &cfg);
+        let route_ok = nav_ok.find_route([500.0, 1600.0], [2600.0, 1600.0], WaterMode::Normal);
+        assert!(route_ok.is_some(), "42 deg ramp must be walkable for worst dino (44.77 deg limit)");
+
+        // Case 2: 48 deg ramp (above 44.77 deg worst-dino limit) -> MUST be blocked
+        let mut tris_steep = Vec::new();
+        let rise_48 = 600.0 * 48.0f32.to_radians().tan();
+        add_quad(&mut tris_steep, [0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [1000.0, w, 0.0], [0.0, w, 0.0]);
+        add_quad(&mut tris_steep, [1000.0, 0.0, 0.0], [1600.0, 0.0, rise_48], [1600.0, w, rise_48], [1000.0, w, 0.0]);
+        add_quad(&mut tris_steep, [1600.0, 0.0, rise_48], [w, 0.0, rise_48], [w, w, rise_48], [1600.0, w, rise_48]);
+        let nav_steep = build_synthetic_navmesh(&tris_steep, &[], w, -1e9, &cfg);
+        let route_steep = nav_steep.find_route([500.0, 1600.0], [2600.0, 1600.0], WaterMode::Normal);
+        assert!(route_steep.is_none(), "48 deg ramp must be blocked for worst dino (44.77 deg limit)");
+    }
+
+    #[test]
+    fn test_water_modes_avoid_normal_follow() {
+        let cfg = test_cfg();
+        let w = cfg.tile_cells as f32 * cfg.cell_size_cm; // 3200 cm
+
+        // Terrain with a river channel running horizontally in the middle (y in [1200..2000], bed at z=-200)
+        // and dry land bridges/banks around the West end (x < 700) and North/South (y < 1000 or y > 2200)
+        let mut tris = Vec::new();
+        // Flat dry floor at z=100 everywhere except river trough x in [700..3200], y in [1200..2000]
+        add_quad(&mut tris, [0.0, 0.0, 100.0], [w, 0.0, 100.0], [w, 1100.0, 100.0], [0.0, 1100.0, 100.0]);
+        add_quad(&mut tris, [0.0, 2100.0, 100.0], [w, 2100.0, 100.0], [w, w, 100.0], [0.0, w, 100.0]);
+        add_quad(&mut tris, [0.0, 1100.0, 100.0], [700.0, 1100.0, 100.0], [700.0, 2100.0, 100.0], [0.0, 2100.0, 100.0]);
+        // Gentle sloped river banks & deep bed at z=-150
+        add_quad(&mut tris, [700.0, 1100.0, 100.0], [w, 1100.0, 100.0], [w, 1400.0, -150.0], [700.0, 1400.0, -150.0]);
+        add_quad(&mut tris, [700.0, 1400.0, -150.0], [w, 1400.0, -150.0], [w, 1800.0, -150.0], [700.0, 1800.0, -150.0]);
+        add_quad(&mut tris, [700.0, 1800.0, -150.0], [w, 1800.0, -150.0], [w, 2100.0, 100.0], [700.0, 2100.0, 100.0]);
+
+        // River water surface at z=80 covering x in [700..3200], y in [1100..2100]
+        let water_tris = vec![
+            ([700.0, 1100.0, 80.0], [w, 1100.0, 80.0], [700.0, 2100.0, 80.0], 4u8),
+            ([w, 1100.0, 80.0], [w, 2100.0, 80.0], [700.0, 2100.0, 80.0], 4u8),
+        ];
+
+        let nav = build_synthetic_navmesh(&tris, &water_tris, w, -1e9, &cfg);
+
+        // Route from North-East bank (2200, 600) to South-East bank (2200, 2600):
+        // AvoidWater should detour West around the river over dry land (x < 700), with ~0% water!
+        // FollowWater / Normal should cross directly through the river!
+        let r_avoid = nav.find_route([2200.0, 600.0], [2200.0, 2600.0], WaterMode::AvoidWater).unwrap();
+        let r_normal = nav.find_route([2200.0, 600.0], [2200.0, 2600.0], WaterMode::Normal).unwrap();
+        let r_follow = nav.find_route([1000.0, 600.0], [2800.0, 600.0], WaterMode::FollowWater).unwrap();
+        let r_avoid2 = nav.find_route([1000.0, 600.0], [2800.0, 600.0], WaterMode::AvoidWater).unwrap();
+
+        assert!(
+            r_avoid.water_distance_cm() < 10.0,
+            "AvoidWater should detour around river; got water={:.1}cm",
+            r_avoid.water_distance_cm()
+        );
+        assert!(
+            r_normal.water_distance_cm() > 400.0,
+            "Normal mode should cross the short river directly; got water={:.1}cm",
+            r_normal.water_distance_cm()
+        );
+        assert!(
+            r_follow.water_distance_cm() > r_avoid2.water_distance_cm() + 800.0,
+            "FollowWater should dip into and follow the river channel; follow_w={:.1}cm vs avoid_w={:.1}cm",
+            r_follow.water_distance_cm(),
+            r_avoid2.water_distance_cm()
+        );
+    }
+
+    #[test]
+    fn test_step_height_and_overhead_clearance() {
+        let cfg = test_cfg();
+        let w = cfg.tile_cells as f32 * cfg.cell_size_cm;
+
+        // 24 cm flat step (<= 36 cm Dryosaurus limit) -> walkable
+        let mut tris_step_ok = Vec::new();
+        add_quad(&mut tris_step_ok, [0.0, 0.0, 0.0], [1600.0, 0.0, 0.0], [1600.0, w, 0.0], [0.0, w, 0.0]);
+        add_quad(&mut tris_step_ok, [1600.0, 0.0, 24.0], [w, 0.0, 24.0], [w, w, 24.0], [1600.0, w, 24.0]);
+        let nav_ok = build_synthetic_navmesh(&tris_step_ok, &[], w, -1e9, &cfg);
+        assert!(nav_ok.find_route([600.0, 1600.0], [2600.0, 1600.0], WaterMode::Normal).is_some());
+
+        // 60 cm flat step (> 36 cm limit) -> blocked
+        let mut tris_step_hi = Vec::new();
+        add_quad(&mut tris_step_hi, [0.0, 0.0, 0.0], [1600.0, 0.0, 0.0], [1600.0, w, 0.0], [0.0, w, 0.0]);
+        add_quad(&mut tris_step_hi, [1600.0, 0.0, 60.0], [w, 0.0, 60.0], [w, w, 60.0], [1600.0, w, 60.0]);
+        let nav_hi = build_synthetic_navmesh(&tris_step_hi, &[], w, -1e9, &cfg);
+        assert!(nav_hi.find_route([600.0, 1600.0], [2600.0, 1600.0], WaterMode::Normal).is_none());
+
+        // Low ceiling at 220 cm (< 344 cm T-Rex height) across entire middle -> blocked
+        let mut tris_low_ceil = Vec::new();
+        add_quad(&mut tris_low_ceil, [0.0, 0.0, 0.0], [w, 0.0, 0.0], [w, w, 0.0], [0.0, w, 0.0]);
+        add_quad(&mut tris_low_ceil, [1300.0, 0.0, 220.0], [1900.0, 0.0, 220.0], [1900.0, w, 220.0], [1300.0, w, 220.0]);
+        let nav_low = build_synthetic_navmesh(&tris_low_ceil, &[], w, -1e9, &cfg);
+        assert!(nav_low.find_route([600.0, 1600.0], [2600.0, 1600.0], WaterMode::Normal).is_none());
+
+        // High bridge at 450 cm (>= 344 cm T-Rex height) -> walkable underneath!
+        let mut tris_hi_ceil = Vec::new();
+        add_quad(&mut tris_hi_ceil, [0.0, 0.0, 0.0], [w, 0.0, 0.0], [w, w, 0.0], [0.0, w, 0.0]);
+        add_quad(&mut tris_hi_ceil, [1300.0, 0.0, 450.0], [1900.0, 0.0, 450.0], [1900.0, w, 450.0], [1300.0, w, 450.0]);
+        let nav_high = build_synthetic_navmesh(&tris_hi_ceil, &[], w, -1e9, &cfg);
+        assert!(nav_high.find_route([600.0, 1600.0], [2600.0, 1600.0], WaterMode::Normal).is_some());
+    }
+}

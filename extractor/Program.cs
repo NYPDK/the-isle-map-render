@@ -54,6 +54,8 @@ internal static class Program
             "rebuild-grass" => LandscapeExtractor.RebuildGrassOnly(provider, mapPath, outDir),
             "export-grass-field" => LandscapeExtractor.ExportGrassFieldOnly(provider, mapPath, outDir),
             "patch-ls-rock" => LandscapeMatProbe.PatchVolcanoRock(provider, outDir),
+            "probe-collision" => CollisionExtractor.Probe(provider, mapPath),
+            "extract-collision" => CollisionExtractor.Extract(provider, mapPath, outDir, maxCells),
             "extract" => new WorldExtractor(provider, mapPath, outDir, maxTexSize, landscapeTexSize, maxCells, includeGrass).Extract(),
             _ => throw new ArgumentException($"Unknown mode '{mode}'. Run with --help.")
         };

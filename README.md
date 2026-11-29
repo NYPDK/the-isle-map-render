@@ -4,9 +4,10 @@ Extracts **The Isle (Evrima: Gateway)** directly from Unreal Engine 5.6 game fil
 
 ## Components
 
-- `extractor/` (C# / .NET 10): Reads `.pak`/`.utoc`/`.ucas` archives via [CUE4Parse](https://github.com/FabianFG/CUE4Parse) and exports terrain, meshes, splines, materials, textures, and grass density maps.
+- `extractor/` (C# / .NET 10): Reads `.pak`/`.utoc`/`.ucas` archives via [CUE4Parse](https://github.com/FabianFG/CUE4Parse) and exports terrain, meshes, splines, materials, textures, grass density maps, and Pawn collision geometry.
 - `renderer/` (Rust / Vulkan): Orthographic tile renderer with hardware ray-traced soft shadows and 1-bounce GI (`--no-rt` for raster fallback), ACES Filmic tonemapping, and pure-Rust JPEG XL encoding (`~4 GB` total).
-- `viewer/` (Rust / Vulkan): Native slippy-tile desktop viewer with async JXL streaming, coordinate grid, minimap, landmark presets, and distance ruler.
+- `navmesh/` (Rust): 3D multi-layer NavMesh builder and Bidirectional A* pathfinder tuned to the worst-case non-climbing playable dinosaur (`<=44.77°` slope, `88 cm` radius, `344 cm` height, `<=36 cm` step) with `Avoid Water`, `Normal`, and `Follow Water` routing.
+- `viewer/` (Rust / Vulkan): Native slippy-tile desktop viewer with async JXL streaming, NavMesh overlay, point-to-point water-aware routing, coordinate grid, minimap, landmark presets, and distance ruler.
 
 ## Requirements
 
@@ -44,12 +45,19 @@ cargo build --release --manifest-path renderer/Cargo.toml
 ```
 Helpful flags: `--resume`, `--build-pyramid`, `--tiles "x0,y0..x1,y1"`, `--no-rt`.
 
-### 4. View
+### 4. Build NavMesh (Optional)
+```bash
+dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- extract-collision --out extracted/gateway_collision
+cargo run --release --manifest-path navmesh/Cargo.toml -- build \
+  --scene extracted/gateway --collision extracted/gateway_collision --out output/gateway_navmesh
+```
+
+### 5. View
 ```bash
 cargo build --release --manifest-path viewer/Cargo.toml
 ./viewer/target/release/isle-map-viewer output/gateway_z7
 ```
-Controls: drag/`WASD` pan, scroll/`+`/`-` zoom, right-click/`M` ruler, `G` grid, `H` HUD, `F` fullscreen, `R` reset, `F5` reload, `Ctrl+S` PNG snapshot.
+Controls: drag/`WASD` pan, scroll/`+`/`-` zoom, `N` NavMesh overlay, `P` / `Shift+Click` point-to-point route (`Avoid` / `Normal` / `Follow` water), right-click/`M` ruler, `G` grid, `H` HUD, `F` fullscreen, `R` reset, `F5` reload, `Ctrl+S` PNG snapshot.
 
 ## Disclaimer & License
 
