@@ -146,4 +146,68 @@ mod tests {
         let nav_high = build_synthetic_navmesh(&tris_hi_ceil, &[], w, -1e9, &cfg);
         assert!(nav_high.find_route([600.0, 1600.0], [2600.0, 1600.0], WaterMode::Normal).is_some());
     }
+
+    fn make_closed_box(x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> Vec<([f32; 3], [f32; 3], [f32; 3], u8, f32)> {
+        let mut out = Vec::new();
+        // Top (+Z outward: CCW in +X right, +Y down means a->d->c->b for +Z? Recall tri_normal_z: add_quad uses (a,b,d),(b,c,d))
+        // Check add_quad: (0,0)->(1,0)->(0,1) gives e1=(1,0,0), e2=(0,1,0), e1xe2 = +Z!
+        add_quad(&mut out, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]); // top (+Z)
+        add_quad(&mut out, [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0]); // bottom (-Z)
+        add_quad(&mut out, [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]); // north (-Y)
+        add_quad(&mut out, [x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]); // south (+Y)
+        add_quad(&mut out, [x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]); // west (-X)
+        add_quad(&mut out, [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]); // east (+X)
+        out
+    }
+
+    #[test]
+    fn test_solid_boulder_no_interior_navmesh_while_bridge_stays_two_layer() {
+        use crate::builder::build_synthetic_navmesh_with_solids;
+
+        let cfg = test_cfg();
+        let w = cfg.tile_cells as f32 * cfg.cell_size_cm;
+
+        // Flat lakebed at z=-200 with lake water at z=100 everywhere
+        let mut terrain = Vec::new();
+        add_quad(&mut terrain, [0.0, 0.0, -200.0], [w, 0.0, -200.0], [w, w, -200.0], [0.0, w, -200.0]);
+        let water_tris = vec![
+            ([0.0, 0.0, 100.0], [w, 0.0, 100.0], [0.0, w, 100.0], 2u8),
+            ([w, 0.0, 100.0], [w, w, 100.0], [0.0, w, 100.0], 2u8),
+        ];
+
+        // 1. Huge closed boulder sitting in the lake: x=[800..1800], y=[800..1800], z=[-250..800]
+        let boulder = make_closed_box(800.0, 800.0, -250.0, 1800.0, 1800.0, 800.0);
+        // 2. Closed 1m-thick bridge deck floating 5m above the lake: x=[2100..2900], y=[400..2800], z=[600..700]
+        let bridge = make_closed_box(2100.0, 400.0, 600.0, 2900.0, 2800.0, 700.0);
+
+        let nav = build_synthetic_navmesh_with_solids(&terrain, &[boulder, bridge], &water_tris, w, -1e9, &cfg);
+
+        // Inside the solid boulder (1300, 1300): MUST have ZERO water or low-Z polygons inside [-250..750]!
+        for p in &nav.polys {
+            if p.contains_xy(1300.0, 1300.0) {
+                assert!(
+                    p.z_min > 750.0,
+                    "Found phantom navmesh INSIDE solid boulder at z={:.1}cm (area={:?})!",
+                    p.z_min,
+                    p.area_enum()
+                );
+            }
+        }
+
+        // Under the closed 1m bridge (2500, 1600): MUST have BOTH WaterDeep (z~100) AND Land deck (z~700)!
+        let mut saw_river = false;
+        let mut saw_deck = false;
+        for p in &nav.polys {
+            if p.contains_xy(2500.0, 1600.0) {
+                if p.area_enum() == NavArea::WaterDeep && (p.z_min - 100.0).abs() < 30.0 {
+                    saw_river = true;
+                }
+                if p.area_enum() == NavArea::Land && (p.z_min - 700.0).abs() < 30.0 {
+                    saw_deck = true;
+                }
+            }
+        }
+        assert!(saw_river, "Closed bridge deck should still leave swimmable river open underneath!");
+        assert!(saw_deck, "Closed bridge deck should remain walkable on top!");
+    }
 }

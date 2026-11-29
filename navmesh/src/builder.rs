@@ -15,6 +15,189 @@ const AREA_MASK: u8 = 0x7F;
 const MAX_OPEN_HEIGHT: u16 = u16::MAX;
 
 #[derive(Copy, Clone, Debug)]
+struct InstHit {
+    smin: i32,
+    smax: i32,
+    dir: i8, // -1 = underside (entering solid going +Z), +1 = topside (exiting solid going +Z), 0 = vertical wall
+    area_flags: u8,
+}
+
+/// Reusable per-tile buffer for 1D vertical winding solid-fill of a single collision mesh instance.
+/// Fills the interior between matched underside (-1) and topside (+1) faces of the same object so
+/// solid boulders/cliffs/walls never contain hollow walkable/water cavities, while bridges, arches,
+/// tunnels, and multi-story interiors remain completely open.
+struct SolidVolumeBuffer {
+    w: usize,
+    stamp: u32,
+    cell_stamp: Vec<u32>,
+    cell_hits: Vec<Vec<InstHit>>,
+    touched: Vec<usize>,
+    entries: Vec<InstHit>,
+    exits: Vec<InstHit>,
+    merged_entries: Vec<InstHit>,
+    merged_exits: Vec<InstHit>,
+    events: Vec<InstHit>,
+}
+
+impl SolidVolumeBuffer {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            w,
+            stamp: 0,
+            cell_stamp: vec![0; w * h],
+            cell_hits: vec![Vec::new(); w * h],
+            touched: Vec::with_capacity(256),
+            entries: Vec::with_capacity(8),
+            exits: Vec::with_capacity(8),
+            merged_entries: Vec::with_capacity(8),
+            merged_exits: Vec::with_capacity(8),
+            events: Vec::with_capacity(16),
+        }
+    }
+
+    #[inline]
+    fn begin_instance(&mut self) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.cell_stamp.fill(0);
+            self.stamp = 1;
+        }
+        self.touched.clear();
+    }
+
+    #[inline]
+    fn push_hit(&mut self, ix: usize, iy: usize, hit: InstHit) {
+        let cidx = iy * self.w + ix;
+        if self.cell_stamp[cidx] != self.stamp {
+            self.cell_stamp[cidx] = self.stamp;
+            self.cell_hits[cidx].clear();
+            self.touched.push(cidx);
+        }
+        self.cell_hits[cidx].push(hit);
+    }
+
+    fn flush_to_heightfield(&mut self, hf: &mut Heightfield, merge_thr: i32) {
+        let w = self.w;
+        for &cidx in &self.touched {
+            let ix = cidx % w;
+            let iy = cidx / w;
+            let hits = &self.cell_hits[cidx];
+
+            self.entries.clear();
+            self.exits.clear();
+            for &h in hits {
+                if h.dir == 0 {
+                    hf.add_span(ix, iy, h.smin, h.smax.max(h.smin + 1), h.area_flags, merge_thr);
+                } else if h.dir < 0 {
+                    self.entries.push(h);
+                } else {
+                    self.exits.push(h);
+                }
+            }
+
+            if self.entries.is_empty() {
+                for &h in &self.exits {
+                    hf.add_span(ix, iy, h.smin, h.smax.max(h.smin + 1), h.area_flags, merge_thr);
+                }
+                continue;
+            }
+            if self.exits.is_empty() {
+                for &h in &self.entries {
+                    hf.add_span(ix, iy, h.smin, h.smax.max(h.smin + 1), 0, merge_thr);
+                }
+                continue;
+            }
+
+            // Coalesce same-sign seam triangles within 4 voxels (48 cm) so curved-surface triangle
+            // seams inside a single 50 cm cell never double-count entry/exit winding depth.
+            self.entries.sort_unstable_by_key(|h| (h.smin, h.smax));
+            self.merged_entries.clear();
+            for &h in &self.entries {
+                if let Some(last) = self.merged_entries.last_mut() {
+                    if h.smin <= last.smax + 4 {
+                        last.smax = last.smax.max(h.smax);
+                        continue;
+                    }
+                }
+                self.merged_entries.push(h);
+            }
+
+            self.exits.sort_unstable_by_key(|h| (h.smin, h.smax));
+            self.merged_exits.clear();
+            for &h in &self.exits {
+                if let Some(last) = self.merged_exits.last_mut() {
+                    if h.smin <= last.smax + 4 {
+                        if h.smax > last.smax {
+                            let keep_old = (h.smax - last.smax) <= merge_thr
+                                && (last.area_flags & AREA_MASK) != 0
+                                && (h.area_flags & AREA_MASK) == 0;
+                            if !keep_old {
+                                last.area_flags = h.area_flags;
+                            }
+                            last.smax = h.smax;
+                        } else if h.smax == last.smax {
+                            let a_old = last.area_flags & AREA_MASK;
+                            let a_new = h.area_flags & AREA_MASK;
+                            if a_new > a_old {
+                                last.area_flags = h.area_flags;
+                            } else if a_new == a_old {
+                                last.area_flags |= h.area_flags & SPAN_FLAG_SLOPED;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                self.merged_exits.push(h);
+            }
+
+            // Merge and sweep bottom-to-top by vertical midpoint (-1 entry before +1 exit on tie)
+            self.events.clear();
+            self.events.extend_from_slice(&self.merged_entries);
+            self.events.extend_from_slice(&self.merged_exits);
+            self.events.sort_unstable_by_key(|h| (h.smin + h.smax, h.dir));
+
+            let mut depth = 0i32;
+            let mut enter_smin = 0i32;
+            let mut last_exit: Option<(i32, u8)> = None;
+
+            for &ev in &self.events {
+                if ev.dir < 0 {
+                    if depth == 0 {
+                        enter_smin = ev.smin;
+                        last_exit = None;
+                    }
+                    depth += 1;
+                } else if depth > 0 {
+                    depth -= 1;
+                    last_exit = Some((ev.smax, ev.area_flags));
+                    if depth == 0 {
+                        hf.add_span(ix, iy, enter_smin, ev.smax.max(enter_smin + 1), ev.area_flags, merge_thr);
+                        last_exit = None;
+                    }
+                } else {
+                    // Unpaired top surface with no underside beneath it in this column
+                    hf.add_span(ix, iy, ev.smin, ev.smax.max(ev.smin + 1), ev.area_flags, merge_thr);
+                }
+            }
+
+            if depth > 0 {
+                if let Some((ex_smax, ex_af)) = last_exit {
+                    // Irregular concave underside grazed twice before exiting the top: still fill solid
+                    hf.add_span(ix, iy, enter_smin, ex_smax.max(enter_smin + 1), ex_af, merge_thr);
+                } else {
+                    // Pure overhang underside with no top in this column: emit thin ceiling block only
+                    for &e in &self.merged_entries {
+                        if e.smin >= enter_smin {
+                            hf.add_span(ix, iy, e.smin, e.smax.max(e.smin + 1), 0, merge_thr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
 struct SolidSpan {
     smin: i32,
     smax: i32,
@@ -113,89 +296,56 @@ impl Heightfield {
         solid_bottom_vox: Option<i32>,
         merge_thr: i32,
     ) {
-        let min_x = v0[0].min(v1[0]).min(v2[0]);
-        let max_x = v0[0].max(v1[0]).max(v2[0]);
-        let min_y = v0[1].min(v1[1]).min(v2[1]);
-        let max_y = v0[1].max(v1[1]).max(v2[1]);
-
-        let bmax_x = self.bmin_x + self.w as f32 * self.cs;
-        let bmax_y = self.bmin_y + self.h as f32 * self.cs;
-        if max_x < self.bmin_x || min_x > bmax_x || max_y < self.bmin_y || min_y > bmax_y {
-            return;
-        }
-
-        let inv_cs = 1.0 / self.cs;
+        let w = self.w;
+        let h = self.h;
+        let bmin_x = self.bmin_x;
+        let bmin_y = self.bmin_y;
+        let cs = self.cs;
         let inv_ch = 1.0 / self.ch;
-        let y0 = (((min_y - self.bmin_y) * inv_cs).floor() as i32).clamp(0, self.h as i32 - 1);
-        let y1 = (((max_y - self.bmin_y) * inv_cs).floor() as i32).clamp(0, self.h as i32 - 1);
+        clip_triangle_to_cells(w, h, bmin_x, bmin_y, cs, v0, v1, v2, |ix, iy, zmin, zmax| {
+            let smin = match solid_bottom_vox {
+                Some(b) => b.min((zmin * inv_ch).floor() as i32 - smin_pad),
+                None => (zmin * inv_ch).floor() as i32 - smin_pad,
+            };
+            let smax = (zmax * inv_ch).ceil() as i32;
+            self.add_span(ix, iy, smin, smax.max(smin + 1), area_flags, merge_thr);
+        });
+    }
 
-        // Clip triangle to each horizontal row y in [y0..=y1], then to each x cell
-        let mut row_in = [[0f32; 3]; 12];
-        let mut row_out = [[0f32; 3]; 12];
-        let mut row_rem = [[0f32; 3]; 12];
-        let mut cell_in = [[0f32; 3]; 12];
-        let mut cell_out = [[0f32; 3]; 12];
-        let mut cell_rem = [[0f32; 3]; 12];
-
-        row_in[0] = v0;
-        row_in[1] = v1;
-        row_in[2] = v2;
-        let mut n_row_in = 3usize;
-
-        for iy in y0..=y1 {
-            let cy_max = self.bmin_y + (iy + 1) as f32 * self.cs;
-            let (n_strip, n_rem) = divide_poly_axis(&row_in[..n_row_in], cy_max, 1, &mut row_out, &mut row_rem);
-            // Copy remaining upper polygon for next row
-            row_in[..n_rem].copy_from_slice(&row_rem[..n_rem]);
-            n_row_in = n_rem;
-
-            if n_strip < 3 {
-                if n_row_in < 3 { break; }
-                continue;
-            }
-
-            let mut sx_min = row_out[0][0];
-            let mut sx_max = row_out[0][0];
-            for p in &row_out[1..n_strip] {
-                if p[0] < sx_min { sx_min = p[0]; }
-                if p[0] > sx_max { sx_max = p[0]; }
-            }
-            let x0 = (((sx_min - self.bmin_x) * inv_cs).floor() as i32).clamp(0, self.w as i32 - 1);
-            let x1 = (((sx_max - self.bmin_x) * inv_cs).floor() as i32).clamp(0, self.w as i32 - 1);
-
-            cell_in[..n_strip].copy_from_slice(&row_out[..n_strip]);
-            let mut n_cell_in = n_strip;
-
-            for ix in x0..=x1 {
-                let cx_max = self.bmin_x + (ix + 1) as f32 * self.cs;
-                let (n_cell, n_crem) = divide_poly_axis(&cell_in[..n_cell_in], cx_max, 0, &mut cell_out, &mut cell_rem);
-                cell_in[..n_crem].copy_from_slice(&cell_rem[..n_crem]);
-                n_cell_in = n_crem;
-
-                if n_cell < 3 {
-                    if n_cell_in < 3 { break; }
-                    continue;
-                }
-
-                let mut zmin = cell_out[0][2];
-                let mut zmax = cell_out[0][2];
-                for p in &cell_out[1..n_cell] {
-                    if p[2] < zmin { zmin = p[2]; }
-                    if p[2] > zmax { zmax = p[2]; }
-                }
-
-                let smin = match solid_bottom_vox {
-                    Some(b) => b.min((zmin * inv_ch).floor() as i32 - smin_pad),
-                    None => (zmin * inv_ch).floor() as i32 - smin_pad,
-                };
+    fn rasterize_triangle_to_solid_buf(
+        &self,
+        buf: &mut SolidVolumeBuffer,
+        v0: [f32; 3],
+        v1: [f32; 3],
+        v2: [f32; 3],
+        dir: i8,
+        area_flags: u8,
+    ) {
+        let inv_ch = 1.0 / self.ch;
+        clip_triangle_to_cells(
+            self.w,
+            self.h,
+            self.bmin_x,
+            self.bmin_y,
+            self.cs,
+            v0,
+            v1,
+            v2,
+            |ix, iy, zmin, zmax| {
+                let smin = (zmin * inv_ch).floor() as i32;
                 let smax = (zmax * inv_ch).ceil() as i32;
-                self.add_span(ix as usize, iy as usize, smin, smax.max(smin + 1), area_flags, merge_thr);
-
-                if n_cell_in < 3 { break; }
-            }
-
-            if n_row_in < 3 { break; }
-        }
+                buf.push_hit(
+                    ix,
+                    iy,
+                    InstHit {
+                        smin,
+                        smax: smax.max(smin + 1),
+                        dir,
+                        area_flags,
+                    },
+                );
+            },
+        );
     }
 
     fn filter_low_hanging_walkable_obstacles(&mut self, walkable_climb: i32) {
@@ -319,6 +469,116 @@ impl Heightfield {
 
 /// Splits a 3D polygon along axis (0=X, 1=Y) at coordinate `split`.
 /// Outputs vertices with `v[axis] <= split` in `out_lo`, and `v[axis] >= split` in `out_hi`.
+#[inline]
+fn clip_triangle_to_cells(
+    w: usize,
+    h: usize,
+    bmin_x: f32,
+    bmin_y: f32,
+    cs: f32,
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    mut on_cell: impl FnMut(usize, usize, f32, f32),
+) {
+    let min_x = v0[0].min(v1[0]).min(v2[0]);
+    let max_x = v0[0].max(v1[0]).max(v2[0]);
+    let min_y = v0[1].min(v1[1]).min(v2[1]);
+    let max_y = v0[1].max(v1[1]).max(v2[1]);
+
+    let bmax_x = bmin_x + w as f32 * cs;
+    let bmax_y = bmin_y + h as f32 * cs;
+    if max_x < bmin_x || min_x > bmax_x || max_y < bmin_y || min_y > bmax_y {
+        return;
+    }
+
+    let inv_cs = 1.0 / cs;
+    let y0 = (((min_y - bmin_y) * inv_cs).floor() as i32).clamp(0, h as i32 - 1);
+    let y1 = (((max_y - bmin_y) * inv_cs).floor() as i32).clamp(0, h as i32 - 1);
+
+    let mut row_in = [[0f32; 3]; 12];
+    let mut row_out = [[0f32; 3]; 12];
+    let mut row_rem = [[0f32; 3]; 12];
+    let mut cell_in = [[0f32; 3]; 12];
+    let mut cell_out = [[0f32; 3]; 12];
+    let mut cell_rem = [[0f32; 3]; 12];
+
+    row_in[0] = v0;
+    row_in[1] = v1;
+    row_in[2] = v2;
+    let mut n_row_in = 3usize;
+
+    let cy_start = bmin_y + y0 as f32 * cs;
+    if min_y < cy_start {
+        let (_, n_hi) = divide_poly_axis(&row_in[..n_row_in], cy_start, 1, &mut row_out, &mut row_rem);
+        if n_hi < 3 {
+            return;
+        }
+        row_in[..n_hi].copy_from_slice(&row_rem[..n_hi]);
+        n_row_in = n_hi;
+    }
+
+    for iy in y0..=y1 {
+        let cy_max = bmin_y + (iy + 1) as f32 * cs;
+        let (n_strip, n_rem) = divide_poly_axis(&row_in[..n_row_in], cy_max, 1, &mut row_out, &mut row_rem);
+        row_in[..n_rem].copy_from_slice(&row_rem[..n_rem]);
+        n_row_in = n_rem;
+
+        if n_strip < 3 {
+            if n_row_in < 3 { break; }
+            continue;
+        }
+
+        let mut sx_min = row_out[0][0];
+        let mut sx_max = row_out[0][0];
+        for p in &row_out[1..n_strip] {
+            if p[0] < sx_min { sx_min = p[0]; }
+            if p[0] > sx_max { sx_max = p[0]; }
+        }
+        let x0 = (((sx_min - bmin_x) * inv_cs).floor() as i32).clamp(0, w as i32 - 1);
+        let x1 = (((sx_max - bmin_x) * inv_cs).floor() as i32).clamp(0, w as i32 - 1);
+
+        cell_in[..n_strip].copy_from_slice(&row_out[..n_strip]);
+        let mut n_cell_in = n_strip;
+
+        let cx_start = bmin_x + x0 as f32 * cs;
+        if sx_min < cx_start {
+            let (_, n_hi) = divide_poly_axis(&cell_in[..n_cell_in], cx_start, 0, &mut cell_out, &mut cell_rem);
+            if n_hi < 3 {
+                if n_row_in < 3 { break; }
+                continue;
+            }
+            cell_in[..n_hi].copy_from_slice(&cell_rem[..n_hi]);
+            n_cell_in = n_hi;
+        }
+
+        for ix in x0..=x1 {
+            let cx_max = bmin_x + (ix + 1) as f32 * cs;
+            let (n_cell, n_crem) = divide_poly_axis(&cell_in[..n_cell_in], cx_max, 0, &mut cell_out, &mut cell_rem);
+            cell_in[..n_crem].copy_from_slice(&cell_rem[..n_crem]);
+            n_cell_in = n_crem;
+
+            if n_cell < 3 {
+                if n_cell_in < 3 { break; }
+                continue;
+            }
+
+            let mut zmin = cell_out[0][2];
+            let mut zmax = cell_out[0][2];
+            for p in &cell_out[1..n_cell] {
+                if p[2] < zmin { zmin = p[2]; }
+                if p[2] > zmax { zmax = p[2]; }
+            }
+
+            on_cell(ix as usize, iy as usize, zmin, zmax);
+
+            if n_cell_in < 3 { break; }
+        }
+
+        if n_row_in < 3 { break; }
+    }
+}
+
 #[inline]
 fn divide_poly_axis(
     verts: &[[f32; 3]],
@@ -801,8 +1061,6 @@ struct BuiltTile {
     edge_east: Vec<Vec<BorderSpan>>,  // len = tile_cells (indexed by ly)
     edge_north: Vec<Vec<BorderSpan>>, // len = tile_cells (indexed by lx)
     edge_south: Vec<Vec<BorderSpan>>, // len = tile_cells (indexed by lx)
-    // Downsampled 16x16 preview cells for fast overview assembly
-    preview_areas: Vec<u8>,
 }
 
 /// Builds a single tile's polygons and intra-tile portals from its compact heightfield.
@@ -1141,47 +1399,6 @@ fn build_tile_polygons(
     let edge_north = collect_strip(false, 0);
     let edge_south = collect_strip(false, tile_cells - 1);
 
-    // Compact 16x16 preview per tile (each block covers 8x8 interior cells = 4 m x 4 m)
-    let mut preview_areas = vec![0u8; 16 * 16];
-    let step = (tile_cells / 16).max(1);
-    for py in 0..16 {
-        for px in 0..16 {
-            let mut counts = [0u16; 5];
-            for dy in 0..step {
-                for dx in 0..step {
-                    let ix = border + px * step + dx;
-                    let iy = border + py * step + dy;
-                    let c = chf.cells[iy * w + ix];
-                    // Prefer Land over Water if both layers exist (e.g. bridge over river)
-                    let mut best = 0u8;
-                    for i in 0..c.count as usize {
-                        let a = chf.spans[c.index as usize + i].area;
-                        if a == NavArea::Land as u8 {
-                            best = a;
-                            break;
-                        } else if a > best {
-                            best = a;
-                        }
-                    }
-                    counts[best as usize] += 1;
-                }
-            }
-            // Pick dominant walkable area if at least 25% of sub-cells are walkable
-            let walkable_total = counts[1] + counts[2] + counts[3] + counts[4];
-            if walkable_total * 4 >= (step * step) as u16 {
-                let mut best_a = 1u8;
-                let mut best_c = 0u16;
-                for a in 1..=4u8 {
-                    if counts[a as usize] > best_c {
-                        best_c = counts[a as usize];
-                        best_a = a;
-                    }
-                }
-                preview_areas[py * 16 + px] = best_a;
-            }
-        }
-    }
-
     BuiltTile {
         tx,
         ty,
@@ -1191,7 +1408,6 @@ fn build_tile_polygons(
         edge_east,
         edge_north,
         edge_south,
-        preview_areas,
     }
 }
 
@@ -1445,28 +1661,52 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
                 }
             }
 
-            // 3b. Rasterize colliding solid instances
+            // 3b. Rasterize colliding solid instances with 1D vertical winding solid-fill
+            // so closed rocks/boulders/cliffs/walls never contain hollow interior rooms or water.
+            let mut solid_buf = SolidVolumeBuffer::new(grid_n, grid_n);
             for &inst_idx in &solid_buckets[tidx] {
                 let inst = &instances[inst_idx as usize];
                 let mesh = &scene.meshes[inst.mesh_id as usize];
                 let neg_det = inst.is_negative_det();
                 let min_nz = effective_min_nz(cfg, inst.slope_behavior, inst.slope_angle_deg);
 
-                for &[i0, i1, i2] in &mesh.indices {
-                    let v0 = inst.transform_point(mesh.verts[i0 as usize]);
-                    let (v1, v2) = if neg_det {
-                        (inst.transform_point(mesh.verts[i2 as usize]), inst.transform_point(mesh.verts[i1 as usize]))
-                    } else {
-                        (inst.transform_point(mesh.verts[i1 as usize]), inst.transform_point(mesh.verts[i2 as usize]))
-                    };
-                    let nz = tri_normal_z(v0, v1, v2);
-                    let af = if nz >= min_nz {
-                        let sloped = if nz < 0.94 { SPAN_FLAG_SLOPED } else { 0 };
-                        (NavArea::Land as u8) | sloped
-                    } else {
-                        0
-                    };
-                    hf.rasterize_triangle(v0, v1, v2, af, 1, None, walkable_climb);
+                if mesh.indices.len() >= 4 {
+                    solid_buf.begin_instance();
+                    for &[i0, i1, i2] in &mesh.indices {
+                        let v0 = inst.transform_point(mesh.verts[i0 as usize]);
+                        let (v1, v2) = if neg_det {
+                            (inst.transform_point(mesh.verts[i2 as usize]), inst.transform_point(mesh.verts[i1 as usize]))
+                        } else {
+                            (inst.transform_point(mesh.verts[i1 as usize]), inst.transform_point(mesh.verts[i2 as usize]))
+                        };
+                        let nz = tri_normal_z(v0, v1, v2);
+                        let dir = if nz > 0.05 { 1 } else if nz < -0.05 { -1 } else { 0 };
+                        let af = if nz >= min_nz {
+                            let sloped = if nz < 0.94 { SPAN_FLAG_SLOPED } else { 0 };
+                            (NavArea::Land as u8) | sloped
+                        } else {
+                            0
+                        };
+                        hf.rasterize_triangle_to_solid_buf(&mut solid_buf, v0, v1, v2, dir, af);
+                    }
+                    solid_buf.flush_to_heightfield(&mut hf, walkable_climb);
+                } else {
+                    for &[i0, i1, i2] in &mesh.indices {
+                        let v0 = inst.transform_point(mesh.verts[i0 as usize]);
+                        let (v1, v2) = if neg_det {
+                            (inst.transform_point(mesh.verts[i2 as usize]), inst.transform_point(mesh.verts[i1 as usize]))
+                        } else {
+                            (inst.transform_point(mesh.verts[i1 as usize]), inst.transform_point(mesh.verts[i2 as usize]))
+                        };
+                        let nz = tri_normal_z(v0, v1, v2);
+                        let af = if nz >= min_nz {
+                            let sloped = if nz < 0.94 { SPAN_FLAG_SLOPED } else { 0 };
+                            (NavArea::Land as u8) | sloped
+                        } else {
+                            0
+                        };
+                        hf.rasterize_triangle(v0, v1, v2, af, 1, None, walkable_climb);
+                    }
                 }
             }
 
@@ -1691,14 +1931,16 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
         }
     }
 
-    // 5c. Prune tiny isolated unreachable micro-components (< 100 m^2, e.g. lone boulder tops / cliff ledges)
-    // so clicks near cliffs/waterfalls always snap onto real connected walkable terrain.
-    let min_component_cm2 = 1_000_000.0f64; // 100 m^2
+    // 5c. Prune unreachable isolated components (< 10,000 m^2, e.g. cliff-ringed boulder tops, flat
+    // rock plateaus, building roofs, and trapped ledges that no non-climbing dinosaur can ever reach).
+    let min_component_cm2 = 100_000_000.0f64; // 10,000 m^2 (100 m x 100 m)
     let mut comp_visited = vec![false; polys.len()];
     let mut keep_poly = vec![true; polys.len()];
     let mut bfs_queue: Vec<usize> = Vec::new();
     let mut pruned_polys = 0usize;
     let mut pruned_components = 0usize;
+    let mut kept_comp_areas_m2: Vec<(f64, usize)> = Vec::new();
+    let mut largest_pruned_m2: Vec<(f64, usize)> = Vec::new();
 
     for start_pi in 0..polys.len() {
         if comp_visited[start_pi] {
@@ -1724,15 +1966,34 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
         if comp_area < min_component_cm2 {
             pruned_components += 1;
             pruned_polys += bfs_queue.len();
+            if comp_area >= 2_500_000.0 {
+                largest_pruned_m2.push((comp_area * 1e-4, bfs_queue.len()));
+            }
             for &u in &bfs_queue {
                 keep_poly[u] = false;
             }
+        } else {
+            kept_comp_areas_m2.push((comp_area * 1e-4, bfs_queue.len()));
         }
+    }
+
+    kept_comp_areas_m2.sort_by(|a, b| b.0.total_cmp(&a.0));
+    largest_pruned_m2.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!(
+        "[NavMesh] Connected components kept (>=10,000 m^2): {} | top areas (m^2): {:?}",
+        kept_comp_areas_m2.len(),
+        kept_comp_areas_m2.iter().take(10).map(|(a, n)| format!("{a:.0}m^2({n})")).collect::<Vec<_>>()
+    );
+    if !largest_pruned_m2.is_empty() {
+        println!(
+            "[NavMesh] Largest pruned unreachable islands (250..10,000 m^2): {:?}",
+            largest_pruned_m2.iter().take(10).map(|(a, n)| format!("{a:.0}m^2({n})")).collect::<Vec<_>>()
+        );
     }
 
     if pruned_polys > 0 {
         println!(
-            "[NavMesh] Pruned {} isolated micro-components ({} tiny ledge/boulder polys < 100 m^2).",
+            "[NavMesh] Pruned {} isolated unreachable components ({} boulder-top/ledge/roof polys < 10,000 m^2).",
             pruned_components, pruned_polys
         );
         let mut old_to_new = vec![INVALID_POLY; polys.len()];
@@ -1785,25 +2046,25 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
         portals.extend_from_slice(&plist[..polys[pi].portal_count as usize]);
     }
 
-    // 6. Build overview raster (overview_size x overview_size) covering exact world_size_x x world_size_y
+    // 6. Build overview raster (overview_size x overview_size) directly from final surviving polygons
+    // so zoomed-out texture and zoomed-in vector NavMesh match 1:1 with zero pruned artifacts.
     let ov_w = cfg.overview_size as usize;
     let ov_h = cfg.overview_size as usize;
     let mut overview_area = vec![0u8; ov_w * ov_h];
-    for bt in &built_tiles {
-        let tx = bt.tx as usize;
-        let ty = bt.ty as usize;
-        for py in 0..16 {
-            let wy = origin_y + (ty as f32 + (py as f32 + 0.5) / 16.0) * tile_world;
-            let oy = (((wy - origin_y) / world_size_y) * ov_h as f32).floor() as i32;
-            if oy < 0 || oy >= ov_h as i32 { continue; }
-            for px in 0..16 {
-                let a = bt.preview_areas[py * 16 + px];
-                if a == 0 { continue; }
-                let wx = origin_x + (tx as f32 + (px as f32 + 0.5) / 16.0) * tile_world;
-                let ox = (((wx - origin_x) / world_size_x) * ov_w as f32).floor() as i32;
-                if ox < 0 || ox >= ov_w as i32 { continue; }
-                let dst = &mut overview_area[oy as usize * ov_w + ox as usize];
-                if *dst == 0 || a == NavArea::Land as u8 {
+    let inv_wx = ov_w as f32 / world_size_x;
+    let inv_wy = ov_h as f32 / world_size_y;
+    for p in &polys {
+        let a = p.area;
+        if a == 0 { continue; }
+        let x0 = (((p.min_x - origin_x) * inv_wx).floor() as i32).clamp(0, ov_w as i32 - 1) as usize;
+        let x1 = ((((p.max_x - origin_x) * inv_wx).ceil() as i32) - 1).clamp(x0 as i32, ov_w as i32 - 1) as usize;
+        let y0 = (((p.min_y - origin_y) * inv_wy).floor() as i32).clamp(0, ov_h as i32 - 1) as usize;
+        let y1 = ((((p.max_y - origin_y) * inv_wy).ceil() as i32) - 1).clamp(y0 as i32, ov_h as i32 - 1) as usize;
+        for oy in y0..=y1 {
+            let row = oy * ov_w;
+            for ox in x0..=x1 {
+                let dst = &mut overview_area[row + ox];
+                if *dst == 0 || a == NavArea::Land as u8 || (a == NavArea::WaterShallow as u8 && *dst != NavArea::Land as u8) {
                     *dst = a;
                 }
             }
@@ -1898,6 +2159,18 @@ pub fn build_synthetic_navmesh(
     ocean_z: f32,
     cfg: &NavMeshConfig,
 ) -> NavMesh {
+    build_synthetic_navmesh_with_solids(triangles, &[], water_tris, world_size_cm, ocean_z, cfg)
+}
+
+#[cfg(test)]
+pub fn build_synthetic_navmesh_with_solids(
+    terrain_tris: &[([f32; 3], [f32; 3], [f32; 3], u8, f32)],
+    solid_objects: &[Vec<([f32; 3], [f32; 3], [f32; 3], u8, f32)>],
+    water_tris: &[([f32; 3], [f32; 3], [f32; 3], u8)],
+    world_size_cm: f32,
+    ocean_z: f32,
+    cfg: &NavMeshConfig,
+) -> NavMesh {
     let tile_cells = cfg.tile_cells as usize;
     let border = cfg.border_cells as usize;
     let cs = cfg.cell_size_cm;
@@ -1911,7 +2184,7 @@ pub fn build_synthetic_navmesh(
     let shallow_vox = (cfg.shallow_water_depth_cm / ch).round().max(1.0) as i32;
 
     let mut hf = Heightfield::new(grid_n, grid_n, -border_w, -border_w, cs, ch);
-    for &(v0, v1, v2, sb, sang) in triangles {
+    for &(v0, v1, v2, sb, sang) in terrain_tris {
         let nz = tri_normal_z(v0, v1, v2);
         let min_nz = effective_min_nz(cfg, sb, sang);
         let af = if nz >= min_nz {
@@ -1921,6 +2194,23 @@ pub fn build_synthetic_navmesh(
             0
         };
         hf.rasterize_triangle(v0, v1, v2, af, 4, None, walkable_climb);
+    }
+    let mut solid_buf = SolidVolumeBuffer::new(grid_n, grid_n);
+    for obj in solid_objects {
+        solid_buf.begin_instance();
+        for &(v0, v1, v2, sb, sang) in obj {
+            let nz = tri_normal_z(v0, v1, v2);
+            let dir = if nz > 0.05 { 1 } else if nz < -0.05 { -1 } else { 0 };
+            let min_nz = effective_min_nz(cfg, sb, sang);
+            let af = if nz >= min_nz {
+                let sloped = if nz < 0.94 { SPAN_FLAG_SLOPED } else { 0 };
+                (NavArea::Land as u8) | sloped
+            } else {
+                0
+            };
+            hf.rasterize_triangle_to_solid_buf(&mut solid_buf, v0, v1, v2, dir, af);
+        }
+        solid_buf.flush_to_heightfield(&mut hf, walkable_climb);
     }
     hf.filter_low_hanging_walkable_obstacles(walkable_climb);
     hf.filter_ledge_spans(walkable_height, walkable_climb, sloped_climb);
@@ -1977,6 +2267,6 @@ pub fn build_synthetic_navmesh(
         tiles: vec![NavTileIndex { poly_start: 0, poly_count: polys.len() as u32 }],
         polys,
         portals,
-        overview_area: bt.preview_areas,
+        overview_area: vec![0u8; 16 * 16],
     }
 }
