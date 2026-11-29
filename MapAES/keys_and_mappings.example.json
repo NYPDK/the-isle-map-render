@@ -1,0 +1,9 @@
+{
+  "gameDir": "/path/to/steamapps/common/The Isle",
+  "aesKey": {
+    "hex": "0x0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "usmap": {
+    "file": "TheIsle_UE5.6.0.usmap"
+  }
+}

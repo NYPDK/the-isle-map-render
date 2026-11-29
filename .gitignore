@@ -1,0 +1,32 @@
+# Extracted game assets, rendered tile pyramids & scratch outputs
+extracted/
+output/
+scratch/
+
+# Local game paths, AES keys & UE5 mappings (keep example template only)
+MapAES/*
+!MapAES/keys_and_mappings.example.json
+aes_key.txt
+*.usmap
+*.pak
+*.utoc
+*.ucas
+
+# External upstream CUE4Parse clone
+vendor/
+
+# Build artifacts
+extractor/bin/
+extractor/obj/
+renderer/target/
+viewer/target/
+
+# OS, editor & temporary files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.tmp
+.DS_Store
+Thumbs.db
