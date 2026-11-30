@@ -330,6 +330,16 @@ impl NavMesh {
         self.find_route_with_scratch(start_xy, goal_xy, mode, &mut scratch)
     }
 
+    pub fn find_route_3d(
+        &self,
+        start_xyz: [f32; 3],
+        goal_xyz: [f32; 3],
+        mode: WaterMode,
+    ) -> Option<RouteResult> {
+        let mut scratch = PathfinderScratch::new(self.polys.len());
+        self.find_route_3d_with_scratch(start_xyz, goal_xyz, mode, &mut scratch)
+    }
+
     /// Calculates a point-to-point route using Symmetric Bidirectional A* over the polygon
     /// portal graph followed by area-preserving Stupid Simple Funnel string pulling.
     pub fn find_route_with_scratch(
@@ -339,9 +349,37 @@ impl NavMesh {
         mode: WaterMode,
         scratch: &mut PathfinderScratch,
     ) -> Option<RouteResult> {
-        let t0 = Instant::now();
         let (start_poly, start_pt) = self.find_nearest_poly(start_xy[0], start_xy[1], mode, 80_000.0)?;
         let (goal_poly, goal_pt) = self.find_nearest_poly(goal_xy[0], goal_xy[1], mode, 80_000.0)?;
+        self.find_route_between_polys(start_poly, start_pt, goal_poly, goal_pt, mode, scratch)
+    }
+
+    /// 3D layer-aware route calculation (snaps start/goal near their exact 3D Z height so
+    /// clicks inside a tunnel or on a bridge deck stay locked to that vertical layer).
+    pub fn find_route_3d_with_scratch(
+        &self,
+        start_xyz: [f32; 3],
+        goal_xyz: [f32; 3],
+        mode: WaterMode,
+        scratch: &mut PathfinderScratch,
+    ) -> Option<RouteResult> {
+        let (start_poly, start_pt) = self
+            .find_nearest_poly_near_z(start_xyz[0], start_xyz[1], start_xyz[2], None, 80_000.0)?;
+        let (goal_poly, goal_pt) = self
+            .find_nearest_poly_near_z(goal_xyz[0], goal_xyz[1], goal_xyz[2], None, 80_000.0)?;
+        self.find_route_between_polys(start_poly, start_pt, goal_poly, goal_pt, mode, scratch)
+    }
+
+    fn find_route_between_polys(
+        &self,
+        start_poly: u32,
+        start_pt: [f32; 3],
+        goal_poly: u32,
+        goal_pt: [f32; 3],
+        mode: WaterMode,
+        scratch: &mut PathfinderScratch,
+    ) -> Option<RouteResult> {
+        let t0 = Instant::now();
 
         if start_poly == goal_poly {
             let area = self.polys[start_poly as usize].area_enum();

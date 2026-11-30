@@ -15,7 +15,9 @@ pub enum RoutePickSlot {
 struct RouteJob {
     id: u64,
     start_xy: [f32; 2],
+    start_z: Option<f32>,
     goal_xy: [f32; 2],
+    goal_z: Option<f32>,
     mode: WaterMode,
 }
 
@@ -43,7 +45,9 @@ pub struct NavOverlayState {
     pub pick_slot: Option<RoutePickSlot>,
     pub water_mode: WaterMode,
     pub start_world: Option<[f32; 2]>,
+    pub start_world_z: Option<f32>,
     pub goal_world: Option<[f32; 2]>,
+    pub goal_world_z: Option<f32>,
 
     next_job_id: u64,
     pending_job_id: Option<u64>,
@@ -68,7 +72,9 @@ impl NavOverlayState {
             pick_slot: None,
             water_mode: WaterMode::Normal,
             start_world: None,
+            start_world_z: None,
             goal_world: None,
+            goal_world_z: None,
             next_job_id: 1,
             pending_job_id: None,
             active_route: None,
@@ -175,12 +181,44 @@ impl NavOverlayState {
                     while let Ok(newer) = job_rx.try_recv() {
                         job = newer;
                     }
-                    let result = nav.find_route_with_scratch(
-                        job.start_xy,
-                        job.goal_xy,
-                        job.mode,
-                        &mut scratch,
-                    );
+                    let result = match (job.start_z, job.goal_z) {
+                        (Some(sz), Some(gz)) => nav.find_route_3d_with_scratch(
+                            [job.start_xy[0], job.start_xy[1], sz],
+                            [job.goal_xy[0], job.goal_xy[1], gz],
+                            job.mode,
+                            &mut scratch,
+                        ),
+                        (Some(sz), None) => {
+                            let gz = nav
+                                .find_nearest_poly(job.goal_xy[0], job.goal_xy[1], job.mode, 80_000.0)
+                                .map(|(_, pt)| pt[2])
+                                .unwrap_or(sz);
+                            nav.find_route_3d_with_scratch(
+                                [job.start_xy[0], job.start_xy[1], sz],
+                                [job.goal_xy[0], job.goal_xy[1], gz],
+                                job.mode,
+                                &mut scratch,
+                            )
+                        }
+                        (None, Some(gz)) => {
+                            let sz = nav
+                                .find_nearest_poly(job.start_xy[0], job.start_xy[1], job.mode, 80_000.0)
+                                .map(|(_, pt)| pt[2])
+                                .unwrap_or(gz);
+                            nav.find_route_3d_with_scratch(
+                                [job.start_xy[0], job.start_xy[1], sz],
+                                [job.goal_xy[0], job.goal_xy[1], gz],
+                                job.mode,
+                                &mut scratch,
+                            )
+                        }
+                        (None, None) => nav.find_route_with_scratch(
+                            job.start_xy,
+                            job.goal_xy,
+                            job.mode,
+                            &mut scratch,
+                        ),
+                    };
                     if done_tx
                         .send(RouteDone {
                             id: job.id,
@@ -205,6 +243,14 @@ impl NavOverlayState {
     }
 
     pub fn set_point_from_click(&mut self, wx: f32, wy: f32) {
+        self.set_point_from_click_opt_z(wx, wy, None);
+    }
+
+    pub fn set_point_from_click_3d(&mut self, wx: f32, wy: f32, wz: f32) {
+        self.set_point_from_click_opt_z(wx, wy, Some(wz));
+    }
+
+    fn set_point_from_click_opt_z(&mut self, wx: f32, wy: f32, wz: Option<f32>) {
         let slot = self.pick_slot.unwrap_or_else(|| {
             if self.start_world.is_none() || self.goal_world.is_some() {
                 RoutePickSlot::Start
@@ -215,6 +261,7 @@ impl NavOverlayState {
         match slot {
             RoutePickSlot::Start => {
                 self.start_world = Some([wx, wy]);
+                self.start_world_z = wz;
                 if self.goal_world.is_none() {
                     self.pick_slot = Some(RoutePickSlot::Goal);
                 } else {
@@ -223,6 +270,7 @@ impl NavOverlayState {
             }
             RoutePickSlot::Goal => {
                 self.goal_world = Some([wx, wy]);
+                self.goal_world_z = wz;
                 self.pick_slot = None;
             }
         }
@@ -239,12 +287,15 @@ impl NavOverlayState {
 
     pub fn swap_endpoints(&mut self) {
         std::mem::swap(&mut self.start_world, &mut self.goal_world);
+        std::mem::swap(&mut self.start_world_z, &mut self.goal_world_z);
         self.request_route();
     }
 
     pub fn clear_route(&mut self) {
         self.start_world = None;
+        self.start_world_z = None;
         self.goal_world = None;
+        self.goal_world_z = None;
         self.active_route = None;
         self.no_route_found = false;
         self.pending_job_id = None;
@@ -268,9 +319,32 @@ impl NavOverlayState {
         let _ = tx.send(RouteJob {
             id,
             start_xy: a,
+            start_z: self.start_world_z,
             goal_xy: b,
+            goal_z: self.goal_world_z,
             mode: self.water_mode,
         });
+    }
+
+    /// Counts distinct vertical walkable layers (>2.5 m apart) at world `(wx, wy)` (e.g. tunnel under hill, bridge over river).
+    pub fn sample_layer_count_at_world(&self, wx: f32, wy: f32) -> usize {
+        let Some(nav) = self.navmesh.as_ref() else {
+            return 0;
+        };
+        let (tx, ty) = nav.world_to_tile(wx, wy);
+        if tx < 0 || ty < 0 || (tx as u32) >= nav.header.tiles_x || (ty as u32) >= nav.header.tiles_y {
+            return 0;
+        }
+        let mut zs: Vec<f32> = Vec::new();
+        for p in nav.tile_polys(tx as u32, ty as u32) {
+            if p.contains_xy(wx, wy) {
+                let z = p.sample_z(wx, wy);
+                if !zs.iter().any(|&oz| (oz - z).abs() < 250.0) {
+                    zs.push(z);
+                }
+            }
+        }
+        zs.len()
     }
 
     /// Fast O(1) cursor area lookup (uses exact NavPolys when zoomed in, overview grid otherwise).
@@ -455,13 +529,37 @@ impl NavOverlayState {
                     prev = cur;
                 }
 
-                // Second pass: area-coded colored segments (gold=land, aqua=shallow, blue=river/ocean)
+                // Second pass: area-coded colored segments (gold=land, aqua=shallow, blue=river/ocean;
+                // underground/tunnel segments passing beneath an upper walkable layer render in bright violet-cyan)
+                let is_underground = |wx: f32, wy: f32, wz: f32| -> bool {
+                    let Some(nav) = self.navmesh.as_ref() else {
+                        return false;
+                    };
+                    let (tx, ty) = nav.world_to_tile(wx, wy);
+                    if tx < 0 || ty < 0 || (tx as u32) >= nav.header.tiles_x || (ty as u32) >= nav.header.tiles_y {
+                        return false;
+                    }
+                    for p in nav.tile_polys(tx as u32, ty as u32) {
+                        if p.contains_xy(wx, wy) && p.sample_z(wx, wy) > wz + 400.0 {
+                            return true;
+                        }
+                    }
+                    false
+                };
                 let mut prev_pt = route.points[0];
                 let mut prev_s = to_screen(prev_pt.x, prev_pt.y);
                 for &pt in &route.points[1..] {
                     let cur_s = to_screen(pt.x, pt.y);
                     let seg_area = if prev_pt.area == pt.area { prev_pt.area } else { pt.area };
-                    let col = route_area_color(seg_area, route.mode);
+                    let mid_x = 0.5 * (prev_pt.x + pt.x);
+                    let mid_y = 0.5 * (prev_pt.y + pt.y);
+                    let mid_z = 0.5 * (prev_pt.z + pt.z);
+                    let under = is_underground(mid_x, mid_y, mid_z);
+                    let col = if under {
+                        egui::Color32::from_rgb(208, 132, 255)
+                    } else {
+                        route_area_color(seg_area, route.mode)
+                    };
                     painter.line_segment([prev_s, cur_s], egui::Stroke::new(3.2, col));
                     prev_pt = pt;
                     prev_s = cur_s;
@@ -613,6 +711,7 @@ impl NavOverlayState {
                             legend_chip(ui, egui::Color32::from_rgb(62, 232, 238), "Shallow");
                             legend_chip(ui, egui::Color32::from_rgb(54, 152, 255), "River/Lake");
                             legend_chip(ui, egui::Color32::from_rgb(36, 102, 210), "Coast");
+                            legend_chip(ui, egui::Color32::from_rgb(208, 132, 255), "Tunnel Route");
                         });
                     }
 
@@ -792,6 +891,15 @@ pub fn area_label(area: NavArea) -> &'static str {
         NavArea::Ocean => "Coastal Ocean",
         NavArea::Unwalkable => "Unwalkable",
     }
+}
+
+pub fn route_area_color_linear(area: NavArea, mode: WaterMode) -> [f32; 3] {
+    let c = route_area_color(area, mode);
+    let to_lin = |v: u8| -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    [to_lin(c.r()), to_lin(c.g()), to_lin(c.b())]
 }
 
 fn route_area_color(area: NavArea, mode: WaterMode) -> egui::Color32 {

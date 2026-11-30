@@ -1611,8 +1611,6 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
             let pad_bmax_x = tile_bmin_x + tile_world + border_world;
             let pad_bmax_y = tile_bmin_y + tile_world + border_world;
             let grid_n = tile_cells + 2 * border;
-            // Solid-earth bottom well below any seabed or sunken cliff mesh so mountains are never hollow
-            let solid_earth_vox = ((ocean_z - 50_000.0) / ch).floor() as i32;
 
             let mut hf = Heightfield::new(grid_n, grid_n, pad_bmin_x, pad_bmin_y, cs, ch);
 
@@ -1656,7 +1654,10 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
                         } else {
                             0
                         };
-                        hf.rasterize_triangle(a, b, c, af, 16, Some(solid_earth_vox), walkable_climb);
+                        // Keep landscape as a watertight surface crust (~1.2 m thick) rather than
+                        // filling solid down to -inf, so underground tunnels and caves passing
+                        // beneath non-hole landscape hills remain open while surface cliffs stay sealed.
+                        hf.rasterize_triangle(a, b, c, af, 10, None, walkable_climb);
                     }
                 }
             }

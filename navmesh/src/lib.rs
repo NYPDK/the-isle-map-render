@@ -210,4 +210,70 @@ mod tests {
         assert!(saw_river, "Closed bridge deck should still leave swimmable river open underneath!");
         assert!(saw_deck, "Closed bridge deck should remain walkable on top!");
     }
+
+    #[test]
+    fn test_tunnel_under_walkable_hill_routes_through_interior() {
+        use crate::builder::build_synthetic_navmesh_with_solids;
+
+        let cfg = test_cfg();
+        let w = cfg.tile_cells as f32 * cfg.cell_size_cm; // 3200 cm
+
+        // Terrain: flat approaches at z=0 on y=[0..900] and y=[2300..3200], and an impassable
+        // steep-walled plateau/hill at z=1200 spanning y=[900..2300] across the entire X width!
+        let mut terrain = Vec::new();
+        add_quad(&mut terrain, [0.0, 0.0, 0.0], [w, 0.0, 0.0], [w, 900.0, 0.0], [0.0, 900.0, 0.0]);
+        add_quad(&mut terrain, [0.0, 2300.0, 0.0], [w, 2300.0, 0.0], [w, w, 0.0], [0.0, w, 0.0]);
+        add_quad(&mut terrain, [0.0, 900.0, 1200.0], [w, 900.0, 1200.0], [w, 2300.0, 1200.0], [0.0, 2300.0, 1200.0]);
+
+        // Underground tunnel running straight through x=[1200..2000], y=[850..2350] at z=0..650:
+        // solid floor slab z=[-40..0], solid ceiling slab z=[600..650], side walls
+        let floor_slab = make_closed_box(1200.0, 850.0, -40.0, 2000.0, 2350.0, 0.0);
+        let ceil_slab = make_closed_box(1200.0, 850.0, 600.0, 2000.0, 2350.0, 650.0);
+        let left_wall = make_closed_box(1160.0, 850.0, -40.0, 1200.0, 2350.0, 650.0);
+        let right_wall = make_closed_box(2000.0, 850.0, -40.0, 2040.0, 2350.0, 650.0);
+
+        let nav = build_synthetic_navmesh_with_solids(
+            &terrain,
+            &[floor_slab, ceil_slab, left_wall, right_wall],
+            &[],
+            w,
+            -1e9,
+            &cfg,
+        );
+
+        // Inside tunnel midpoint (1600, 1600): BOTH tunnel floor (z~0) AND hill surface above (z~1200) must exist!
+        let mut saw_tunnel = false;
+        let mut saw_hilltop = false;
+        for p in &nav.polys {
+            if p.contains_xy(1600.0, 1600.0) {
+                if (p.z_min - 0.0).abs() < 30.0 {
+                    saw_tunnel = true;
+                }
+                if (p.z_min - 1200.0).abs() < 30.0 {
+                    saw_hilltop = true;
+                }
+            }
+        }
+        assert!(saw_tunnel, "Underground tunnel floor must remain open under walkable hill!");
+        assert!(saw_hilltop, "Walkable hill surface above tunnel must also exist!");
+
+        // Route from north portal (1600, 400) to south portal (1600, 2800) MUST pass through the tunnel at z~0!
+        let route = nav
+            .find_route([1600.0, 400.0], [1600.0, 2800.0], WaterMode::Normal)
+            .expect("Route through underground tunnel must succeed");
+        assert!(
+            route.total_distance_cm < 2600.0,
+            "Tunnel route should be direct (~2400cm), got {:.1}cm",
+            route.total_distance_cm
+        );
+        for pt in &route.points {
+            assert!(
+                pt.z.abs() < 50.0,
+                "Tunnel route elevation must stay at tunnel floor z~0, jumped to z={:.1}cm at ({:.0},{:.0})",
+                pt.z,
+                pt.x,
+                pt.y
+            );
+        }
+    }
 }
