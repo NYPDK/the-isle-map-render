@@ -1,12 +1,37 @@
-# Extracted game assets, collision data, navmeshes, renders & scratch outputs
+# Extracted game assets, open-format exports, collision data, navmeshes, renders & scratch outputs
 extracted/
+exported/
 output/
 scratch/
 navmesh.bin
-navmesh.obj
+navmesh*.glb
+navmesh*.obj
+navmesh*.mtl
+navmesh*.geojson
+navmesh*.json
+open_export.json
 navmesh_preview.png
 snapshot_*.png
 *.jxl
+*.glb
+*.gltf
+*.obj
+*.mtl
+*.geojson
+*.jsonl
+*.csv
+*.tex
+*.bin
+*.u8
+*.u16
+*.u32
+*.rg8
+*.rgba8
+*.r8
+
+# Python bytecode from reference readers
+__pycache__/
+*.py[cod]
 
 # Local game paths, AES keys & UE5 game/mapping files (keep example template only)
 MapAES/*

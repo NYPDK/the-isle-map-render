@@ -57,6 +57,44 @@ public sealed class AssetRegistry
     public uint SplineMeshCount => _nextSplineId;
     public IReadOnlyList<MaterialEntryJson> Materials => _materials;
 
+    public List<object> GetMeshCatalog()
+    {
+        lock (_meshLock)
+        {
+            return _meshMap
+                .Where(kv => kv.Value.Id != SceneConstants.InvalidId)
+                .OrderBy(kv => kv.Value.Id)
+                .Select(kv => (object)new
+                {
+                    Id = kv.Value.Id,
+                    Path = kv.Key,
+                    File = $"meshes/m_{kv.Value.Id:D6}.bin",
+                    HasFoliageMat = kv.Value.HasFoliageMat,
+                    HasWaterMat = kv.Value.HasWaterMat,
+                    BoundsRadiusCm = kv.Value.BoundsRadius,
+                })
+                .ToList();
+        }
+    }
+
+    public List<object> GetTextureCatalog()
+    {
+        lock (_texLock)
+        {
+            return _texMap
+                .Where(kv => kv.Value.Id != SceneConstants.InvalidId)
+                .OrderBy(kv => kv.Value.Id)
+                .Select(kv => (object)new
+                {
+                    Id = kv.Value.Id,
+                    Path = kv.Key,
+                    File = $"textures/t_{kv.Value.Id:D6}.tex",
+                    HasAlpha = kv.Value.HasAlpha,
+                })
+                .ToList();
+        }
+    }
+
     public ulong NaniteFallbackUsed;
     public ulong FailedMeshes;
     public ulong FailedTextures;

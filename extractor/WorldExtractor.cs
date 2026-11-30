@@ -182,11 +182,17 @@ public sealed class WorldExtractor
             _instBw.Flush();
             _ovBw.Flush();
 
-            // 5. Write materials.json & manifest.json
+            // 5. Write materials.json, meshes.json, textures.json & manifest.json
             var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
             File.WriteAllText(
                 Path.Combine(_outDir, "materials.json"),
                 JsonSerializer.Serialize(registry.Materials, jsonOpts));
+            File.WriteAllText(
+                Path.Combine(_outDir, "meshes.json"),
+                JsonSerializer.Serialize(registry.GetMeshCatalog(), jsonOpts));
+            File.WriteAllText(
+                Path.Combine(_outDir, "textures.json"),
+                JsonSerializer.Serialize(registry.GetTextureCatalog(), jsonOpts));
 
             var manifest = new SceneManifestJson
             {

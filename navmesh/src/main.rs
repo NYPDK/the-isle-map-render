@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use isle_navmesh::{CollisionScene, NavArea, NavMesh, NavMeshConfig, WaterMode, build_navmesh};
+use isle_navmesh::{
+    CollisionScene, ExportCoordSpace, ExportOptions, NavArea, NavMesh, NavMeshConfig, WaterMode,
+    build_navmesh, export_geojson, export_glb, export_graph_json, export_obj_with_options,
+};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -32,6 +35,38 @@ impl From<WaterArg> for WaterMode {
     }
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ExportFormatArg {
+    /// glTF 2.0 binary (.glb) for Blender, Three.js / WebGL, Unity, Unreal, Godot
+    Glb,
+    /// Wavefront OBJ + MTL (.obj) with deduplicated vertices and area groups
+    Obj,
+    /// RFC 7946 GeoJSON (.geojson) with 3D polygon rings and neighbor IDs
+    Geojson,
+    /// Open navigation graph JSON (.json) with polygons, heights, and portals
+    Json,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CoordSpaceArg {
+    /// Standard 3D/WebGL/glTF right-handed Y-up meters (x=East, y=Up, z=South)
+    GltfMeters,
+    /// Unreal Engine Z-up meters (x=East, y=South, z=Up)
+    UeMeters,
+    /// Raw Unreal Engine Z-up centimeters (x=East, y=South, z=Up)
+    UeCm,
+}
+
+impl From<CoordSpaceArg> for ExportCoordSpace {
+    fn from(c: CoordSpaceArg) -> Self {
+        match c {
+            CoordSpaceArg::GltfMeters => ExportCoordSpace::GltfYUpMeters,
+            CoordSpaceArg::UeMeters => ExportCoordSpace::UeZUpMeters,
+            CoordSpaceArg::UeCm => ExportCoordSpace::UeZUpCm,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Build a tiled 3D NavMesh from extracted Gateway landscape + UE5 Pawn collision bundle
@@ -54,6 +89,36 @@ enum Command {
         export_obj: bool,
     },
 
+    /// Export navmesh.bin to standard open formats (glTF 2.0 GLB, OBJ+MTL, GeoJSON, Graph JSON)
+    Export {
+        #[arg(long, default_value = "output/gateway_navmesh/navmesh.bin")]
+        navmesh: PathBuf,
+
+        /// Output format: glb, obj, geojson, or json
+        #[arg(long, value_enum)]
+        format: ExportFormatArg,
+
+        /// Output file path
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Exclude coastal ocean polygons (much smaller file for land + inland rivers/lakes)
+        #[arg(long)]
+        no_ocean: bool,
+
+        /// Optional XY crop bounds in UE centimeters: "min_x,min_y,max_x,max_y"
+        #[arg(long)]
+        bounds: Option<String>,
+
+        /// Output coordinate system & units (default: gltf-meters for 3D tools, or ue-meters / ue-cm)
+        #[arg(long, value_enum, default_value_t = CoordSpaceArg::GltfMeters)]
+        coords: CoordSpaceArg,
+
+        /// Omit portal/neighbor links from GeoJSON / Graph JSON exports
+        #[arg(long)]
+        no_portals: bool,
+    },
+
     /// Compute and inspect a point-to-point route in world coordinates (cm)
     Route {
         #[arg(long, default_value = "output/gateway_navmesh/navmesh.bin")]
@@ -74,6 +139,10 @@ enum Command {
         /// Print detailed route diagnostics and sample waypoints
         #[arg(long)]
         verbose: bool,
+
+        /// Emit machine-readable JSON route output to stdout
+        #[arg(long)]
+        json: bool,
     },
 
     /// Render a visual overview PNG of the NavMesh (optionally overlaying test routes)
@@ -102,6 +171,18 @@ fn parse_xy(s: &str) -> Result<[f32; 2]> {
     let x: f32 = parts[0].trim().parse().context("Invalid X coordinate")?;
     let y: f32 = parts[1].trim().parse().context("Invalid Y coordinate")?;
     Ok([x, y])
+}
+
+fn parse_bounds(s: &str) -> Result<[f32; 4]> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 4 {
+        bail!("Expected 'min_x,min_y,max_x,max_y', got '{}'", s);
+    }
+    let x0: f32 = parts[0].trim().parse().context("Invalid min_x")?;
+    let y0: f32 = parts[1].trim().parse().context("Invalid min_y")?;
+    let x1: f32 = parts[2].trim().parse().context("Invalid max_x")?;
+    let y1: f32 = parts[3].trim().parse().context("Invalid max_y")?;
+    Ok([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
 
 fn main() -> Result<()> {
@@ -156,12 +237,53 @@ fn main() -> Result<()> {
             println!("  Coastal Ocean:  {:.2} km^2", stats.ocean_area_km2);
         }
 
+        Command::Export {
+            navmesh: nav_path,
+            format,
+            out,
+            no_ocean,
+            bounds,
+            coords,
+            no_portals,
+        } => {
+            let nav = NavMesh::load(&nav_path)?;
+            let opts = ExportOptions {
+                include_ocean: !no_ocean,
+                bounds_xy_cm: bounds.as_deref().map(parse_bounds).transpose()?,
+                coords: coords.into(),
+                include_portals: !no_portals,
+            };
+            let t0 = std::time::Instant::now();
+            let sum = match format {
+                ExportFormatArg::Glb => export_glb(&nav, &out, &opts)?,
+                ExportFormatArg::Obj => export_obj_with_options(&nav, &out, &opts)?,
+                ExportFormatArg::Geojson => export_geojson(&nav, &out, &opts)?,
+                ExportFormatArg::Json => export_graph_json(&nav, &out, &opts)?,
+            };
+            println!(
+                "[Export {:?}] Wrote {} ({:.2} MB) in {:.2}s | {} polys | {} verts | {} tris{}",
+                format,
+                out.display(),
+                sum.bytes_written as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64(),
+                sum.poly_count,
+                sum.vertex_count,
+                sum.triangle_count,
+                if sum.portal_count > 0 {
+                    format!(" | {} portals", sum.portal_count)
+                } else {
+                    String::new()
+                }
+            );
+        }
+
         Command::Route {
             navmesh: nav_path,
             from,
             to,
             water,
             verbose,
+            json: as_json,
         } => {
             let nav = NavMesh::load(&nav_path)?;
             let a = parse_xy(&from)?;
@@ -169,6 +291,37 @@ fn main() -> Result<()> {
             let mode: WaterMode = water.into();
             match nav.find_route(a, b, mode) {
                 Some(r) => {
+                    if as_json {
+                        let pts: Vec<serde_json::Value> = r
+                            .points
+                            .iter()
+                            .map(|p| {
+                                serde_json::json!({
+                                    "x_cm": p.x,
+                                    "y_cm": p.y,
+                                    "z_cm": p.z,
+                                    "area": p.area as u8,
+                                    "area_name": format!("{:?}", p.area),
+                                })
+                            })
+                            .collect();
+                        let out_json = serde_json::json!({
+                            "found": true,
+                            "mode": mode.label(),
+                            "total_distance_m": r.total_distance_cm * 0.01,
+                            "land_distance_m": r.land_distance_cm * 0.01,
+                            "shallow_water_distance_m": r.shallow_water_distance_cm * 0.01,
+                            "deep_water_distance_m": r.deep_water_distance_cm * 0.01,
+                            "ocean_distance_m": r.ocean_distance_cm * 0.01,
+                            "elevation_gain_m": r.elevation_gain_cm * 0.01,
+                            "elevation_loss_m": r.elevation_loss_cm * 0.01,
+                            "polygons_visited": r.polygons_visited,
+                            "compute_ms": r.compute_ms,
+                            "points": pts,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&out_json)?);
+                        return Ok(());
+                    }
                     let mut dist2d_cm = 0.0f64;
                     let mut max_step_2d = 0.0f64;
                     let mut max_step_dz = 0.0f64;
@@ -227,7 +380,16 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                None => println!("[Route: {}] No walkable route found!", mode.label()),
+                None => {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::json!({"found": false, "mode": mode.label()})
+                        );
+                    } else {
+                        println!("[Route: {}] No walkable route found!", mode.label());
+                    }
+                }
             }
         }
 

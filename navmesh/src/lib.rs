@@ -1,10 +1,15 @@
 pub mod builder;
 pub mod collision_scene;
+pub mod export;
 pub mod format;
 pub mod pathfinder;
 
 pub use builder::build_navmesh;
 pub use collision_scene::CollisionScene;
+pub use export::{
+    ExportCoordSpace, ExportOptions, ExportSummary, export_geojson, export_glb, export_graph_json,
+    export_obj_with_options,
+};
 pub use format::{
     INVALID_POLY, NAVMESH_MAGIC, NAVMESH_VERSION, NavArea, NavMesh, NavMeshConfig, NavMeshHeader,
     NavMeshStats, NavPoly, NavPortal, NavTileIndex, WaterMode,
@@ -275,5 +280,62 @@ mod tests {
                 pt.y
             );
         }
+    }
+
+    #[test]
+    fn test_open_format_exporters_glb_obj_geojson_json() {
+        let cfg = test_cfg();
+        let w = cfg.tile_cells as f32 * cfg.cell_size_cm;
+        let mut tris = Vec::new();
+        add_quad(&mut tris, [0.0, 0.0, 100.0], [w, 0.0, 100.0], [w, w, 100.0], [0.0, w, 100.0]);
+        let nav = build_synthetic_navmesh(&tris, &[], w, -1e9, &cfg);
+
+        let tmp = std::env::temp_dir().join("isle_navmesh_export_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let opts = ExportOptions::default();
+
+        // 1. glTF 2.0 binary (.glb): verify magic, version, chunk tags, and JSON structure
+        let glb_path = tmp.join("test.glb");
+        let glb_sum = export_glb(&nav, &glb_path, &opts).unwrap();
+        assert!(glb_sum.poly_count > 0 && glb_sum.triangle_count == glb_sum.poly_count * 2);
+        let glb_bytes = std::fs::read(&glb_path).unwrap();
+        assert_eq!(u32::from_le_bytes(glb_bytes[0..4].try_into().unwrap()), 0x46546C67);
+        assert_eq!(u32::from_le_bytes(glb_bytes[4..8].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(glb_bytes[8..12].try_into().unwrap()) as usize, glb_bytes.len());
+        let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(glb_bytes[16..20].try_into().unwrap()), 0x4E4F534A);
+        let gltf: serde_json::Value = serde_json::from_slice(&glb_bytes[20..20 + json_len]).unwrap();
+        assert_eq!(gltf["asset"]["version"], "2.0");
+        assert!(gltf["meshes"].as_array().unwrap().len() >= 1);
+
+        // 2. Wavefront OBJ + MTL
+        let obj_path = tmp.join("test.obj");
+        let obj_sum = export_obj_with_options(&nav, &obj_path, &opts).unwrap();
+        assert_eq!(obj_sum.poly_count, glb_sum.poly_count);
+        assert!(tmp.join("test.mtl").is_file());
+        let obj_txt = std::fs::read_to_string(&obj_path).unwrap();
+        assert!(obj_txt.contains("mtllib test.mtl") && obj_txt.contains("g Land"));
+
+        // 3. RFC 7946 GeoJSON
+        let gj_path = tmp.join("test.geojson");
+        let gj_sum = export_geojson(&nav, &gj_path, &opts).unwrap();
+        assert_eq!(gj_sum.poly_count, glb_sum.poly_count);
+        let gj: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&gj_path).unwrap()).unwrap();
+        assert_eq!(gj["type"], "FeatureCollection");
+        assert_eq!(gj["features"].as_array().unwrap().len(), glb_sum.poly_count);
+
+        // 4. Open Graph JSON
+        let j_path = tmp.join("test.json");
+        let j_sum = export_graph_json(&nav, &j_path, &opts).unwrap();
+        assert_eq!(j_sum.poly_count, glb_sum.poly_count);
+        let jv: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&j_path).unwrap()).unwrap();
+        assert_eq!(jv["format"], "isle-navmesh-graph-v1");
+        assert_eq!(jv["polys"].as_array().unwrap().len(), glb_sum.poly_count);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
