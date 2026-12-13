@@ -65,6 +65,7 @@ internal static class Program
             "rebuild-grass" => LandscapeExtractor.RebuildGrassOnly(provider, mapPath, outDir),
             "export-grass-field" => LandscapeExtractor.ExportGrassFieldOnly(provider, mapPath, outDir),
             "patch-ls-rock" => LandscapeMatProbe.PatchVolcanoRock(provider, outDir),
+            "patch-nanite" => AssetRegistry.UpgradeNaniteMeshesInPlace(provider, outDir),
             "probe-collision" => CollisionExtractor.Probe(provider, mapPath),
             "extract-collision" => CollisionExtractor.Extract(provider, mapPath, outDir, maxCells),
             "extract" => new WorldExtractor(provider, mapPath, outDir, maxTexSize, landscapeTexSize, maxCells, includeGrass).Extract(),
@@ -160,6 +161,7 @@ internal static class Program
             StringComparer.OrdinalIgnoreCase);
 
         provider.MappingsContainer = new FileUsmapTypeMappingsProvider(cfg.UsmapPath);
+        provider.ReadNaniteData = true;
         provider.Initialize();
         provider.SubmitKey(new FGuid(), new FAesKey(cfg.AesKeyHex));
         provider.PostMount();
@@ -230,7 +232,8 @@ internal static class Program
         Console.WriteLine("Commands:");
         Console.WriteLine("  list-maps              List available maps in the game paks");
         Console.WriteLine("  inspect-deep           Inspect landscape, water, data layers, and FastGeo");
-        Console.WriteLine("  extract                Extract full map scene bundle for Cycles rendering and export");
+        Console.WriteLine("  extract                Extract full map scene bundle for native RT rendering and export");
+        Console.WriteLine("  patch-nanite           Upgrade coarse Nanite fallback meshes in an extracted bundle in-place");
         Console.WriteLine("  extract-collision      Extract UE5 Pawn collision geometry bundle for NavMesh");
         Console.WriteLine("  export-open            Convert an extracted scene bundle to open formats (PNG, GLB/OBJ, CSV/JSONL)");
         Console.WriteLine("  export-collision-open  Convert an extracted collision bundle to open formats (GLB/OBJ, CSV/JSONL)");

@@ -1185,7 +1185,10 @@ public sealed class AssetRegistry
 
         try
         {
-            using var dto = BuildBestStaticMeshDto(mesh);
+            var (defaultMatIds, hasFoliage, hasWater, allSkip) = RegisterMeshMaterials(mesh);
+            bool isFoliageMesh = hasFoliage || key.Contains("/Foliage/", StringComparison.OrdinalIgnoreCase);
+
+            using var dto = BuildBestStaticMeshDto(mesh, isFoliageMesh);
             if (dto == null || dto.LODs.Count == 0 || dto.LODs[0].Vertices.Length == 0 || dto.LODs[0].Indices.Length == 0)
             {
                 Interlocked.Increment(ref FailedMeshes);
@@ -1194,7 +1197,6 @@ public sealed class AssetRegistry
             }
 
             var lod = dto.LODs[0];
-            var (defaultMatIds, hasFoliage, hasWater, allSkip) = RegisterMeshMaterials(mesh);
 
             uint id;
             lock (_meshLock)
@@ -1241,14 +1243,16 @@ public sealed class AssetRegistry
 
         try
         {
-            using var dto = BuildBestStaticMeshDto(sourceMesh);
+            var (defaultMatIds, fFlag, wFlag, _) = RegisterMeshMaterials(sourceMesh, forcedWater);
+            hasFoliage = fFlag;
+            hasWater |= wFlag;
+            bool isFoliageMesh = fFlag || sourceMesh.GetPathName().Contains("/Foliage/", StringComparison.OrdinalIgnoreCase);
+
+            using var dto = BuildBestStaticMeshDto(sourceMesh, isFoliageMesh);
             if (dto == null || dto.LODs.Count == 0 || dto.LODs[0].Vertices.Length == 0 || dto.LODs[0].Indices.Length == 0)
                 return false;
 
             var lod = dto.LODs[0];
-            var (defaultMatIds, fFlag, wFlag, _) = RegisterMeshMaterials(sourceMesh, forcedWater);
-            hasFoliage = fFlag;
-            hasWater |= wFlag;
 
             // Resolve spline parameters walking Template chain if needed
             var splineParams = splineComp.SplineParams;
@@ -1337,6 +1341,8 @@ public sealed class AssetRegistry
 
             if (bMinX > bMaxX) return false;
 
+            EnsureValidTangents(verts, lod.Indices);
+
             uint id;
             lock (_splineLock) { id = _nextSplineId++; }
 
@@ -1352,28 +1358,56 @@ public sealed class AssetRegistry
         }
     }
 
-    private StaticMeshDto? BuildBestStaticMeshDto(UStaticMesh mesh)
+    internal static bool ShouldPreferNanite(int normalTriCount, uint naniteInputTris, bool isFoliage)
+    {
+        if (naniteInputTris == 0)
+            return false;
+        if (normalTriCount < 8)
+            return true;
+        if (isFoliage)
+        {
+            // Foliage meshes are instanced tens of thousands to millions of times; only upgrade
+            // severely broken coarse fallbacks (such as 64-tri tree proxies) with modest Nanite budgets.
+            return normalTriCount < 256
+                && naniteInputTris > (uint)(normalTriCount * 2)
+                && naniteInputTris <= 16_000;
+        }
+        // Non-foliage architectural, structural, and prop meshes: UE5 Nanite fallback proxies
+        // are often decimated down to 200-2,000 tris (collapsing trusses like the Dome main ribs).
+        // Upgrade coarse fallbacks (< 4,000 tris) when Nanite provides materially higher detail
+        // while staying within a fast RT BLAS triangle budget (<= 50,000 tris).
+        return normalTriCount < 4_000
+            && naniteInputTris > (uint)(normalTriCount * 1.25f)
+            && naniteInputTris <= 50_000;
+    }
+
+    internal StaticMeshDto? BuildBestStaticMeshDto(UStaticMesh mesh, bool isFoliage)
     {
         StaticMeshDto? dto = null;
+        int normalTriCount = 0;
         try
         {
             dto = new StaticMeshDto(mesh, _normalMeshOpts);
-            if (dto.LODs.Count > 0 && dto.LODs[0].Indices.Length >= 24)
-                return dto;
+            if (dto.LODs.Count > 0)
+                normalTriCount = dto.LODs[0].Indices.Length / 3;
         }
         catch
         {
             dto?.Dispose();
             dto = null;
+            normalTriCount = 0;
         }
 
-        // If normal LOD0 is missing or degenerate (< 8 tris) and Nanite resources exist, extract Nanite clusters!
-        if (mesh.RenderData?.NaniteResources is { PageStreamingStates.Length: > 0 })
+        var nanite = mesh.RenderData?.NaniteResources;
+        if (nanite is { PageStreamingStates.Length: > 0 } &&
+            ShouldPreferNanite(normalTriCount, nanite.NumInputTriangles, isFoliage))
         {
             try
             {
                 var naniteDto = new StaticMeshDto(mesh, _naniteMeshOpts);
-                if (naniteDto.LODs.Count > 0 && naniteDto.LODs[0].Indices.Length > 0)
+                if (naniteDto.LODs.Count > 0 &&
+                    naniteDto.LODs[0].Vertices.Length > 0 &&
+                    naniteDto.LODs[0].Indices.Length > normalTriCount * 3)
                 {
                     dto?.Dispose();
                     Interlocked.Increment(ref NaniteFallbackUsed);
@@ -1383,7 +1417,7 @@ public sealed class AssetRegistry
             }
             catch
             {
-                // Keep whatever normal LOD we had
+                // Keep normal LOD0 if Nanite page decoding fails
             }
         }
 
@@ -1458,9 +1492,183 @@ public sealed class AssetRegistry
             };
         }
 
+        EnsureValidTangents(verts, lod.Indices);
+
         WriteRawMeshBinary(outPath, new FVector(bMinX, bMinY, bMinZ), new FVector(bMaxX, bMaxY, bMaxZ), verts, lod.Indices, lod.Sections, defaultMatIds);
         float dx = bMaxX - bMinX, dy = bMaxY - bMinY, dz = bMaxZ - bMinZ;
         return 0.5f * MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    /// <summary>
+    /// Computes UV-aligned tangent vectors and bitangent handedness (TanW) for vertices lacking
+    /// explicit tangents (such as UE5 Nanite clusters built with bHasTangents = false).
+    /// Matches UE5's tangent convention so normal maps shade identically to normal LOD0 meshes.
+    /// </summary>
+    internal static void EnsureValidTangents(MeshVertexBin[] verts, uint[] indices)
+    {
+        bool anyMissing = false;
+        for (int i = 0; i < verts.Length; i++)
+        {
+            float lenSq = verts[i].TanX * verts[i].TanX
+                        + verts[i].TanY * verts[i].TanY
+                        + verts[i].TanZ * verts[i].TanZ;
+            if (lenSq < 1e-4f)
+            {
+                anyMissing = true;
+                break;
+            }
+        }
+        if (!anyMissing) return;
+
+        var tanAccum = new Vector3[verts.Length];
+        var bitanAccum = new Vector3[verts.Length];
+
+        for (int i = 0; i + 2 < indices.Length; i += 3)
+        {
+            uint i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+            if (i0 >= (uint)verts.Length || i1 >= (uint)verts.Length || i2 >= (uint)verts.Length)
+                continue;
+
+            ref readonly var v0 = ref verts[i0];
+            ref readonly var v1 = ref verts[i1];
+            ref readonly var v2 = ref verts[i2];
+
+            var e1 = new Vector3(v1.PosX - v0.PosX, v1.PosY - v0.PosY, v1.PosZ - v0.PosZ);
+            var e2 = new Vector3(v2.PosX - v0.PosX, v2.PosY - v0.PosY, v2.PosZ - v0.PosZ);
+            float du1 = v1.U - v0.U, dv1 = v1.V - v0.V;
+            float du2 = v2.U - v0.U, dv2 = v2.V - v0.V;
+            float det = du1 * dv2 - du2 * dv1;
+            if (MathF.Abs(det) <= 1e-10f)
+                continue;
+
+            // Multiply by sign(det) instead of dividing by det so triangle UV area weights naturally
+            // without exploding on sliver triangles.
+            float s = det > 0f ? 1f : -1f;
+            var t = (e1 * dv2 - e2 * dv1) * s;
+            var b = (e2 * du1 - e1 * du2) * s;
+
+            tanAccum[i0] += t; tanAccum[i1] += t; tanAccum[i2] += t;
+            bitanAccum[i0] += b; bitanAccum[i1] += b; bitanAccum[i2] += b;
+        }
+
+        for (int i = 0; i < verts.Length; i++)
+        {
+            float lenSq = verts[i].TanX * verts[i].TanX
+                        + verts[i].TanY * verts[i].TanY
+                        + verts[i].TanZ * verts[i].TanZ;
+            if (lenSq >= 1e-4f)
+                continue;
+
+            var n = new Vector3(verts[i].NormX, verts[i].NormY, verts[i].NormZ);
+            float nLenSq = n.LengthSquared();
+            n = nLenSq > 1e-10f ? Vector3.Normalize(n) : Vector3.UnitZ;
+
+            var tRaw = tanAccum[i] - n * Vector3.Dot(n, tanAccum[i]);
+            Vector3 t;
+            float sign;
+            if (tRaw.LengthSquared() > 1e-10f)
+            {
+                t = Vector3.Normalize(tRaw);
+                sign = Vector3.Dot(Vector3.Cross(n, t), bitanAccum[i]) >= 0f ? 1f : -1f;
+            }
+            else
+            {
+                var up = MathF.Abs(n.Z) < 0.99f ? Vector3.UnitZ : Vector3.UnitX;
+                t = Vector3.Normalize(Vector3.Cross(up, n));
+                sign = 1f;
+            }
+
+            verts[i].TanX = t.X;
+            verts[i].TanY = t.Y;
+            verts[i].TanZ = t.Z;
+            verts[i].TanW = sign;
+        }
+    }
+
+    /// <summary>
+    /// In-place Nanite mesh upgrade for an already-extracted scene directory: scans meshes.json,
+    /// re-extracts any coarse Nanite fallback mesh qualifying under ShouldPreferNanite, and
+    /// preserves existing mesh IDs and default material slot mappings.
+    /// </summary>
+    public static int UpgradeNaniteMeshesInPlace(DefaultFileProvider provider, string extractedDir)
+    {
+        var catalogPath = Path.Combine(extractedDir, "meshes.json");
+        if (!File.Exists(catalogPath))
+        {
+            Console.Error.WriteLine($"[PatchNanite] meshes.json not found in {extractedDir}");
+            return 1;
+        }
+
+        var naniteOpts = new ExportOptions(
+            naniteMeshFormat: ENaniteMeshFormat.NaniteOnly,
+            meshQuality: EMeshQuality.Highest,
+            materialDepth: EMaterialDepth.AllLayers);
+
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(catalogPath));
+        int scanned = 0, upgraded = 0, failed = 0;
+        long oldTrisTotal = 0, newTrisTotal = 0;
+
+        foreach (var el in doc.RootElement.EnumerateArray())
+        {
+            scanned++;
+            uint id = el.GetProperty("Id").GetUInt32();
+            string uePath = el.GetProperty("Path").GetString()!;
+            string relFile = el.GetProperty("File").GetString()!;
+            bool hasFoliage = el.TryGetProperty("HasFoliageMat", out var hf) && hf.GetBoolean();
+            bool isFoliage = hasFoliage || uePath.Contains("/Foliage/", StringComparison.OrdinalIgnoreCase);
+
+            string binPath = Path.Combine(extractedDir, relFile);
+            if (!File.Exists(binPath)) continue;
+
+            uint[] existingDefaultMats;
+            int curTris;
+            using (var fs = File.OpenRead(binPath))
+            using (var br = new BinaryReader(fs))
+            {
+                uint magic = br.ReadUInt32();
+                if (magic != SceneConstants.MeshMagic) continue;
+                fs.Seek(36, SeekOrigin.Begin);
+                curTris = (int)(br.ReadUInt32() / 3);
+                fs.Seek(44, SeekOrigin.Begin);
+                uint matCount = br.ReadUInt32();
+                existingDefaultMats = new uint[matCount];
+                for (int m = 0; m < matCount; m++)
+                    existingDefaultMats[m] = br.ReadUInt32();
+            }
+
+            var pkgPath = NormalizeAssetPath(uePath);
+            if (!provider.TryLoadPackage(pkgPath, out var pkg)) continue;
+            var sm = pkg.GetExports().OfType<UStaticMesh>().FirstOrDefault();
+            var nr = sm?.RenderData?.NaniteResources;
+            if (sm == null || nr is not { PageStreamingStates.Length: > 0 }) continue;
+            if (!ShouldPreferNanite(curTris, nr.NumInputTriangles, isFoliage)) continue;
+
+            try
+            {
+                using var naniteDto = new StaticMeshDto(sm, naniteOpts);
+                if (naniteDto.LODs.Count == 0 ||
+                    naniteDto.LODs[0].Vertices.Length == 0 ||
+                    naniteDto.LODs[0].Indices.Length <= curTris * 3)
+                    continue;
+
+                var lod = naniteDto.LODs[0];
+                int nanTris = lod.Indices.Length / 3;
+                WriteMeshBinary(binPath, lod, existingDefaultMats);
+                upgraded++;
+                oldTrisTotal += curTris;
+                newTrisTotal += nanTris;
+                if (uePath.Contains("/Dome/Meshes/Dome/", StringComparison.OrdinalIgnoreCase))
+                    Console.WriteLine($"  [Dome] m_{id:D6} {sm.Name,-44} {curTris,6:N0}t -> {nanTris,6:N0}t");
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                Console.Error.WriteLine($"  [Warn] Failed Nanite upgrade for m_{id:D6} ({sm.Name}): {ex.Message}");
+            }
+        }
+
+        Console.WriteLine($"[PatchNanite] Scanned {scanned:N0} meshes: upgraded {upgraded:N0} ({oldTrisTotal:N0}t -> {newTrisTotal:N0}t, +{newTrisTotal - oldTrisTotal:N0}t), failed={failed}.");
+        return 0;
     }
 
     private static void WriteRawMeshBinary(

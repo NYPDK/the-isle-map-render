@@ -617,7 +617,9 @@ fn eval_mesh_surface(in: MeshVertOut, front_facing: bool) -> MeshSurface {
         let nm_raw = textureSampleGrad(mat_norm_tex, mat_sampler, nuv, ndx, ndy).xyz * 2.0 - 1.0;
         let nm_z = sqrt(max(0.04, 1.0 - clamp(dot(nm_raw.xy, nm_raw.xy), 0.0, 0.96)));
         let nm_boost = select(1.0, 1.12, is_rock);
-        let t = normalize(in.world_tangent.xyz - n * dot(in.world_tangent.xyz, n));
+        let t_raw = in.world_tangent.xyz - n * dot(in.world_tangent.xyz, n);
+        let t_fallback = cross(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.z) < 0.99), n);
+        let t = normalize(select(t_fallback, t_raw, dot(t_raw, t_raw) > 1e-8));
         let b = cross(n, t) * in.world_tangent.w;
         n = normalize(t * (nm_raw.x * nm_boost) + b * (nm_raw.y * nm_boost) + n * nm_z);
     }
