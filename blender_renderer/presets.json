@@ -1,0 +1,58 @@
+{
+  "reference": {
+    "description": "Balanced tropical midday matching Gateway z7 satellite reference (NW sun, SE soft shadows, crisp AgX contrast)",
+    "sun_elevation": 47.0,
+    "sun_azimuth": 225.0,
+    "sun_size_deg": 1.10,
+    "sun_intensity": 1.00,
+    "sky_strength": 0.27,
+    "air_density": 1.05,
+    "aerosol_density": 0.90,
+    "ozone_density": 1.35,
+    "exposure": -1.22,
+    "look": "AgX - Medium High Contrast",
+    "overcast_factor": 0.0
+  },
+  "golden_hour": {
+    "description": "Warm low-angle golden light carving dramatic relief across volcanic ridges, cliffs, and dense jungle canopy",
+    "sun_elevation": 19.0,
+    "sun_azimuth": 240.0,
+    "sun_size_deg": 1.35,
+    "sun_intensity": 1.15,
+    "sky_strength": 0.26,
+    "air_density": 1.25,
+    "aerosol_density": 1.50,
+    "ozone_density": 1.60,
+    "exposure": -0.58,
+    "look": "AgX - Medium High Contrast",
+    "overcast_factor": 0.0
+  },
+  "dramatic": {
+    "description": "Crisp directional afternoon sunlight with deep shadow relief and punchy AgX filmic contrast",
+    "sun_elevation": 28.0,
+    "sun_azimuth": 215.0,
+    "sun_size_deg": 0.80,
+    "sun_intensity": 1.20,
+    "sky_strength": 0.21,
+    "air_density": 1.15,
+    "aerosol_density": 1.10,
+    "ozone_density": 1.75,
+    "exposure": -1.00,
+    "look": "AgX - High Contrast",
+    "overcast_factor": 0.0
+  },
+  "overcast": {
+    "description": "Soft diffused overcast sky with minimal directional shadows for clean cartographic ground readability",
+    "sun_elevation": 56.0,
+    "sun_azimuth": 225.0,
+    "sun_size_deg": 18.0,
+    "sun_intensity": 0.16,
+    "sky_strength": 0.46,
+    "air_density": 1.20,
+    "aerosol_density": 2.20,
+    "ozone_density": 1.00,
+    "exposure": -0.88,
+    "look": "AgX - Base Contrast",
+    "overcast_factor": 0.72
+  }
+}
