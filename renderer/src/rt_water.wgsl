@@ -584,7 +584,8 @@ fn gerstner_train_band(
     return vec4<f32>(h, wave * env, slope_w.x, slope_w.y);
 }
 
-// Smooth C2 anisotropic warped trochoidal wavelet / chop / ripple octave with exact analytic gradient!
+// Smooth C2 anisotropic warped liquid wavelet / ripple octave with exact analytic gradient!
+// Uses pure smooth Simplex FBM gradients (zero sharp ridged foil creases!).
 fn wavelet_chop_band(
     world_xy: vec2<f32>,
     cs: vec2<f32>,
@@ -596,29 +597,25 @@ fn wavelet_chop_band(
     let q = rot2(world_xy, cs);
     let u = vec2<f32>(q.x * freq, q.y * freq / stretch) + seed;
 
-    let wf = 0.48;
+    let wf = 0.44;
     let wx = quintic_noise_grad(u * wf + vec2<f32>(13.7, 29.1));
     let wy = quintic_noise_grad(u * wf + vec2<f32>(47.3, 11.9));
     let uw = u + vec2<f32>(wx.x - 0.5, wy.x - 0.5) * warp_amt;
     let n = quintic_noise_grad(uw);
 
-    // Smooth trochoidal crest shaping (C-infinity rounded ridge, zero sharp crease artifacts!)
-    let d = n.x * 2.0 - 1.0;
-    let sr = sqrt(d * d + 0.09);
-    let ridge = clamp(1.18 - sr, 0.0, 1.0);
-    let dridge_dn = (-2.0 * d / sr);
-    let h = mix(n.x, ridge * ridge, 0.42);
-    let dh_dn = mix(1.0, 2.0 * ridge * dridge_dn, 0.42);
+    // Gentle liquid gravity-wave skewness (smooth rounded crests & wide troughs, zero pinched creases)
+    let h = n.x * (0.72 + 0.28 * n.x);
+    let dh_dn = 0.72 + 0.56 * n.x;
 
     // Exact 2x2 Jacobian of domain warp uw(u)
     let duwx = vec2<f32>(1.0 + warp_amt * wf * wx.y, warp_amt * wf * wx.z);
     let duwy = vec2<f32>(warp_amt * wf * wy.y, 1.0 + warp_amt * wf * wy.z);
     let dn_du = vec2<f32>(n.y * duwx.x + n.z * duwy.x, n.y * duwx.y + n.z * duwy.y);
-    let dh_du = dh_dn * dn_du * 0.55;
+    let dh_du = dh_dn * dn_du * 0.44;
 
     let slope_q = vec2<f32>(dh_du.x, dh_du.y / stretch);
     let slope_w = rot2(slope_q, vec2<f32>(cs.x, -cs.y));
-    return vec4<f32>(h, ridge * ridge, slope_w.x, slope_w.y);
+    return vec4<f32>(h, h, slope_w.x, slope_w.y);
 }
 
 fn water_wave_sample(
@@ -629,26 +626,26 @@ fn water_wave_sample(
     micro_boost: f32,
     swell_ratio: f32,
 ) -> WaterWaveSample {
-    let f1 = 0.000165 * scale_mul; // ~60.6 m primary ocean swell train
-    let f2 = 0.000385 * scale_mul; // ~26.0 m secondary cross-swell train
-    let f3 = 0.001050 * scale_mul; // ~9.5 m medium directional wind chop
-    let f4 = 0.002950 * scale_mul; // ~3.4 m short wind wavelets
-    let f5 = 0.008400 * scale_mul; // ~1.19 m crisp surface ripples
-    let f6 = 0.023500 * scale_mul; // ~0.42 m capillary micro-ripples
+    let f1 = 0.000148 * scale_mul; // ~67.5 m primary ocean swell train
+    let f2 = 0.000335 * scale_mul; // ~29.8 m secondary cross-swell train
+    let f3 = 0.000880 * scale_mul; // ~11.4 m broad wind waves
+    let f4 = 0.002450 * scale_mul; // ~4.1 m medium smooth wavelets
+    let f5 = 0.006800 * scale_mul; // ~1.47 m fine surface ripples
+    let f6 = 0.018500 * scale_mul; // ~0.54 m delicate micro shimmer (close z7 only)
 
     let safe_px = max(px_cm, 1.0);
-    // Nyquist-safe per-band weights so z7 is razor-sharp while overview stays silky & alias-free
-    let s1 = 0.20 * swell_ratio * smoothstep(2.2, 5.5, (1.0 / f1) / safe_px);
-    let s2 = 0.19 * swell_ratio * smoothstep(2.2, 5.2, (1.0 / f2) / safe_px);
-    let s3 = 0.27 * smoothstep(2.1, 5.0, (1.0 / f3) / safe_px);
-    let s4 = 0.29 * smoothstep(2.0, 4.8, (1.0 / f4) / safe_px);
-    let s5 = 0.26 * micro_boost * smoothstep(1.9, 4.4, (1.0 / f5) / safe_px);
-    let s6 = 0.19 * micro_boost * smoothstep(1.8, 4.0, (1.0 / f6) / safe_px);
+    // Strict Nyquist-safe rolloff (3.2..7.5 px/wave) eliminates high-freq aliasing at 16x16 @ 4K & overview!
+    let s1 = 0.115 * swell_ratio * smoothstep(2.6, 6.2, (1.0 / f1) / safe_px);
+    let s2 = 0.095 * swell_ratio * smoothstep(2.8, 6.4, (1.0 / f2) / safe_px);
+    let s3 = 0.088 * smoothstep(3.0, 6.8, (1.0 / f3) / safe_px);
+    let s4 = 0.072 * smoothstep(3.2, 7.2, (1.0 / f4) / safe_px);
+    let s5 = 0.052 * micro_boost * smoothstep(3.6, 7.8, (1.0 / f5) / safe_px);
+    let s6 = 0.034 * micro_boost * smoothstep(4.2, 8.5, (1.0 / f6) / safe_px);
 
-    // Macro ocean swell packet modulation (authentic rolling wave sets & serene patches)
-    let packet = 0.62 + 0.72 * fbm2(world_xy * 0.000016 + vec2<f32>(11.4, 27.9));
-    // Gently calm slopes at macro full-island overview so swells read cleanly without harsh busy contrast
-    let zoom_cal = mix(1.0, 0.54, smoothstep(65.0, 420.0, safe_px));
+    // Macro ocean swell packet modulation (authentic rolling wave sets & calm pelagic patches)
+    let packet = 0.65 + 0.62 * fbm2(world_xy * 0.000015 + vec2<f32>(11.4, 27.9));
+    // Smooth zoom calibration keeps overview serene and z7 silky-liquid
+    let zoom_cal = mix(1.0, 0.72, smoothstep(50.0, 380.0, safe_px));
     let master = amp * packet * zoom_cal;
 
     var grad = vec2<f32>(0.0, 0.0);
@@ -657,46 +654,46 @@ fn water_wave_sample(
     var w_acc = 0.0;
 
     if (s1 > 0.001) {
-        let b1 = gerstner_train_band(world_xy, vec2<f32>(0.927, 0.375), f1, 2.55, 4.35, vec2<f32>(1.3, 5.7));
+        let b1 = gerstner_train_band(world_xy, vec2<f32>(0.927, 0.375), f1, 2.75, 4.45, vec2<f32>(1.3, 5.7));
         grad += b1.zw * s1;
         crest_acc += b1.y * s1 * 1.15;
         h_acc += b1.x * s1;
         w_acc += s1;
     }
     if (s2 > 0.001) {
-        let b2 = gerstner_train_band(world_xy, vec2<f32>(0.422, -0.906), f2, 2.25, 4.55, vec2<f32>(19.1, 8.3));
+        let b2 = gerstner_train_band(world_xy, vec2<f32>(0.422, -0.906), f2, 2.40, 4.65, vec2<f32>(19.1, 8.3));
         grad += b2.zw * s2;
-        crest_acc += b2.y * s2 * 1.10;
+        crest_acc += b2.y * s2 * 1.05;
         h_acc += b2.x * s2;
         w_acc += s2;
     }
     if (s3 > 0.001) {
-        let b3 = wavelet_chop_band(world_xy, vec2<f32>(-0.342, 0.940), f3, 2.10, 0.82, vec2<f32>(43.7, 21.5));
+        let b3 = wavelet_chop_band(world_xy, vec2<f32>(-0.342, 0.940), f3, 2.35, 0.72, vec2<f32>(43.7, 21.5));
         grad += b3.zw * s3;
-        crest_acc += b3.y * s3 * 0.95;
+        crest_acc += b3.y * s3 * 0.90;
         h_acc += b3.x * s3;
         w_acc += s3;
     }
     if (s4 > 0.001) {
-        let b4 = wavelet_chop_band(world_xy, vec2<f32>(0.883, -0.469), f4, 1.80, 0.78, vec2<f32>(77.2, 61.9));
+        let b4 = wavelet_chop_band(world_xy, vec2<f32>(0.883, -0.469), f4, 2.05, 0.68, vec2<f32>(77.2, 61.9));
         grad += b4.zw * s4;
-        crest_acc += b4.y * s4 * 0.80;
+        crest_acc += b4.y * s4 * 0.75;
         h_acc += b4.x * s4;
         w_acc += s4;
     }
     if (s5 > 0.001) {
-        let b5 = wavelet_chop_band(world_xy, vec2<f32>(0.156, 0.988), f5, 1.50, 0.68, vec2<f32>(113.4, 9.2));
+        let b5 = wavelet_chop_band(world_xy, vec2<f32>(0.156, 0.988), f5, 1.75, 0.58, vec2<f32>(113.4, 9.2));
         grad += b5.zw * s5;
-        crest_acc += b5.y * s5 * 0.65;
+        crest_acc += b5.y * s5 * 0.60;
         h_acc += b5.x * s5;
         w_acc += s5;
     }
     if (s6 > 0.001) {
         let q6 = rot2(world_xy, vec2<f32>(-0.788, -0.616)) * f6 + vec2<f32>(53.1, 88.4);
         let n6 = quintic_noise_grad(q6);
-        let g6 = rot2(n6.yz * 0.52, vec2<f32>(-0.788, 0.616));
+        let g6 = rot2(n6.yz * 0.42, vec2<f32>(-0.788, 0.616));
         grad += g6 * s6;
-        crest_acc += n6.x * s6 * 0.45;
+        crest_acc += n6.x * s6 * 0.40;
         h_acc += n6.x * s6;
         w_acc += s6;
     }
@@ -895,18 +892,18 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
     var mid_color       = vec3<f32>(0.0048, 0.062, 0.104);
     var deep_color      = vec3<f32>(0.0014, 0.0115, 0.044);
     var extinction      = vec3<f32>(1.88, 0.72, 0.58); // Realistic RGB Beer-Lambert (red drops first, blue reaches deepest!)
-    var foam_dist_m     = 1.95;
-    var foam_str        = 0.74;
+    var foam_dist_m     = 1.85;
+    var foam_str        = 0.68;
     var shadow_floor    = 0.40;
-    var glint_str       = 1.10;
-    var refl_str        = 0.62;
-    var refl_geom_boost = 0.25;
-    var fresnel_base    = 0.024;
-    var caustic_str     = 0.46;
-    var refr_boost      = 2.10;
-    var rough_sharp     = 0.070;
-    var rough_broad     = 0.24;
-    var refl_tilt       = 1.35;
+    var glint_str       = 0.82;
+    var refl_str        = 0.55;
+    var refl_geom_boost = 0.24;
+    var fresnel_base    = 0.022;
+    var caustic_str     = 0.34;
+    var refr_boost      = 2.60;
+    var rough_sharp     = 0.105;
+    var rough_broad     = 0.29;
+    var refl_tilt       = 1.85;
 
     if (is_tidal_river) {
         shallow_tint    = vec3<f32>(0.022, 0.136, 0.126);
@@ -914,35 +911,35 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
         deep_color      = vec3<f32>(0.0035, 0.030, 0.065);
         extinction      = vec3<f32>(1.82, 0.84, 0.72);
         foam_dist_m     = 0.42;
-        foam_str        = 0.34;
+        foam_str        = 0.32;
         shadow_floor    = 0.38;
-        glint_str       = 0.72;
-        refl_str        = 0.64;
+        glint_str       = 0.65;
+        refl_str        = 0.58;
         refl_geom_boost = 0.28;
-        fresnel_base    = 0.030;
-        caustic_str     = 0.36;
-        refr_boost      = 2.15;
-        rough_sharp     = 0.072;
-        rough_broad     = 0.24;
-        refl_tilt       = 1.65;
+        fresnel_base    = 0.028;
+        caustic_str     = 0.30;
+        refr_boost      = 2.70;
+        rough_sharp     = 0.100;
+        rough_broad     = 0.28;
+        refl_tilt       = 2.05;
     } else if (water_kind == 2u) {
-        // Inland Tropical Lakes (Highlands Lake, NE Lake, Dam Lake): mirror-clear emerald-cerulean with crisp wind patches!
+        // Inland Tropical Lakes (Highlands Lake, NE Lake, Dam Lake): serene optical glass with delicate wind patches!
         shallow_tint    = vec3<f32>(0.028, 0.122, 0.118);
         mid_color       = vec3<f32>(0.014, 0.078, 0.096);
         deep_color      = vec3<f32>(0.007, 0.048, 0.074);
         extinction      = vec3<f32>(1.74, 0.86, 0.76);
         foam_dist_m     = 0.26;
-        foam_str        = 0.22;
+        foam_str        = 0.20;
         shadow_floor    = 0.40;
-        glint_str       = 0.82;
-        refl_str        = 0.68;
+        glint_str       = 0.70;
+        refl_str        = 0.64;
         refl_geom_boost = 0.36;
-        fresnel_base    = 0.032;
-        caustic_str     = 0.38;
-        refr_boost      = 2.25;
-        rough_sharp     = 0.062;
-        rough_broad     = 0.21;
-        refl_tilt       = 2.15;
+        fresnel_base    = 0.030;
+        caustic_str     = 0.32;
+        refr_boost      = 2.85;
+        rough_sharp     = 0.092;
+        rough_broad     = 0.26;
+        refl_tilt       = 2.45;
     } else if (water_kind == 3u) {
         // Southern Swamp & Bayou: dark polished tannin mirror water contrasting crisp matte duckweed mats!
         shallow_tint    = vec3<f32>(0.020, 0.056, 0.048);
@@ -952,33 +949,33 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
         foam_dist_m     = 0.12;
         foam_str        = 0.10;
         shadow_floor    = 0.36;
-        glint_str       = 0.45;
-        refl_str        = 0.76;
-        refl_geom_boost = 0.42;
-        fresnel_base    = 0.042;
-        caustic_str     = 0.12;
-        refr_boost      = 1.20;
-        rough_sharp     = 0.055;
-        rough_broad     = 0.19;
-        refl_tilt       = 2.35;
+        glint_str       = 0.40;
+        refl_str        = 0.72;
+        refl_geom_boost = 0.40;
+        fresnel_base    = 0.040;
+        caustic_str     = 0.10;
+        refr_boost      = 1.50;
+        rough_sharp     = 0.085;
+        rough_broad     = 0.24;
+        refl_tilt       = 2.65;
     } else if (water_kind == 4u) {
-        // Elevated Jungle Rivers: crystalline emerald-turquoise currents with sparkling riffles & canopy reflections!
+        // Elevated Jungle Rivers: crystalline emerald-turquoise currents with soft sunlit ripples & canopy reflections!
         shallow_tint    = vec3<f32>(0.028, 0.146, 0.128);
         mid_color       = vec3<f32>(0.012, 0.084, 0.088);
         deep_color      = vec3<f32>(0.0065, 0.050, 0.068);
         extinction      = vec3<f32>(1.68, 0.78, 0.68);
-        foam_dist_m     = 0.52;
-        foam_str        = 0.48;
+        foam_dist_m     = 0.50;
+        foam_str        = 0.44;
         shadow_floor    = 0.38;
-        glint_str       = 0.96;
-        refl_str        = 0.64;
-        refl_geom_boost = 0.20;
-        fresnel_base    = 0.030;
-        caustic_str     = 0.44;
-        refr_boost      = 2.35;
-        rough_sharp     = 0.068;
-        rough_broad     = 0.23;
-        refl_tilt       = 1.45;
+        glint_str       = 0.78;
+        refl_str        = 0.60;
+        refl_geom_boost = 0.22;
+        fresnel_base    = 0.028;
+        caustic_str     = 0.36;
+        refr_boost      = 2.95;
+        rough_sharp     = 0.098;
+        rough_broad     = 0.27;
+        refl_tilt       = 1.90;
     }
 
     if (water_kind == 1u) {
@@ -992,52 +989,52 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Compute Slope-Balanced Multi-Spectrum Wave Normals & Crest Energy
+    // 6. Compute Smooth Aerial Liquid Wave Normals & Swell Crest Energy
     // -------------------------------------------------------------------------
     var wn = vec3<f32>(0.0, 0.0, 1.0);
     var crest = 0.0;
     var lake_calm_mirror = 0.0;
 
     if (water_kind == 1u) {
-        let depth_shelter = mix(0.28, 1.0, smoothstep(0.35, 4.5, depth_m));
-        let amp_exp = mix(0.45, 1.0, ocean_exposure);
-        let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.0, 0.78 * depth_shelter * amp_exp, 1.12, 1.0);
+        let depth_shelter = mix(0.24, 1.0, smoothstep(0.45, 5.5, depth_m));
+        let amp_exp = mix(0.36, 1.0, ocean_exposure);
+        let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.0, 0.72 * depth_shelter * amp_exp, 1.0, 1.0);
         wn = ws.normal;
         crest = ws.crest * depth_shelter * amp_exp;
 
-        // Shore-parallel curving shoaling swell ridges approaching exposed sandy beaches!
-        if (depth_m > 0.08 && depth_m < 4.8 && ocean_exposure > 0.08) {
+        // Soft shore-parallel curving shoaling swell ridges approaching exposed sandy beaches!
+        if (depth_m > 0.08 && depth_m < 4.6 && ocean_exposure > 0.12) {
             let sg_len = length(shore_grad);
             if (sg_len > 1.0) {
                 let sg_dir = shore_grad / sg_len;
                 let warp_sh = (fbm2(in.world_pos.xy * 0.0016 + vec2<f32>(6.4, 2.9)) - 0.5) * 3.1;
-                let phase = depth_m * 4.4 + warp_sh;
-                let sh_env = smoothstep(0.08, 0.50, depth_m) * (1.0 - smoothstep(2.0, 4.8, depth_m));
-                let sh_slope = cos(phase) * 0.32 * ocean_exposure * sh_env;
-                let sh_aa = smoothstep(55.0, 12.0, px_cm);
+                let phase = depth_m * 4.2 + warp_sh;
+                let sh_env = smoothstep(0.10, 0.55, depth_m) * (1.0 - smoothstep(1.9, 4.6, depth_m));
+                let sh_slope = cos(phase) * 0.18 * ocean_exposure * sh_env;
+                let sh_aa = smoothstep(55.0, 14.0, px_cm);
                 wn = normalize(vec3<f32>(wn.x + sg_dir.x * sh_slope * sh_aa, wn.y + sg_dir.y * sh_slope * sh_aa, wn.z));
-                crest = max(crest, pow(0.5 + 0.5 * sin(phase), 3.0) * sh_env * ocean_exposure * 1.15);
+                crest = max(crest, pow(0.5 + 0.5 * sin(phase), 3.0) * sh_env * ocean_exposure * 1.05);
             }
         }
     } else if (water_kind == 4u) {
-        // Jungle rivers: lively flowing anisotropic current ripples + extra riffle chop over shallows!
-        let shallow_chop = mix(1.35, 0.92, smoothstep(0.15, 1.25, depth_m));
-        let flow_patch = 0.72 + 0.48 * fbm2(in.world_pos.xy * 0.0012 + vec2<f32>(5.4, 14.8));
-        let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.95, 0.68 * shallow_chop * flow_patch, 1.28, 0.38);
+        // Jungle rivers: silky flowing emerald currents + gentle riffles over shallows
+        let shallow_chop = mix(1.25, 0.88, smoothstep(0.15, 1.25, depth_m));
+        let flow_patch = 0.75 + 0.42 * fbm2(in.world_pos.xy * 0.0012 + vec2<f32>(5.4, 14.8));
+        let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.85, 0.62 * shallow_chop * flow_patch, 1.15, 0.35);
         wn = ws.normal;
-        crest = ws.crest * 0.55;
+        crest = ws.crest * 0.42;
     } else if (water_kind == 2u) {
-        // Inland lakes: glassy mirror coves smoothly transitioning into sparkling breezy cat's-paw wind bands!
-        let wind_patch = smoothstep(0.32, 0.76, fbm2(in.world_pos.xy * 0.00016 + vec2<f32>(7.3, 19.1)));
+        // Inland lakes: glassy mirror coves smoothly transitioning into soft breezy cat's-paw ripples
+        let wind_patch = smoothstep(0.34, 0.78, fbm2(in.world_pos.xy * 0.00016 + vec2<f32>(7.3, 19.1)));
         lake_calm_mirror = 1.0 - wind_patch;
-        let lake_amp = mix(0.14, 0.56, wind_patch);
-        rough_sharp = mix(0.048, 0.076, wind_patch);
-        let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.85, lake_amp, 1.18, 0.32);
+        let lake_amp = mix(0.12, 0.48, wind_patch);
+        rough_sharp = mix(0.080, 0.112, wind_patch);
+        let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.75, lake_amp, 1.05, 0.30);
         wn = ws.normal;
-        crest = ws.crest * 0.25 * wind_patch;
+        crest = ws.crest * 0.20 * wind_patch;
     } else {
         // Bayou swamp: ultra-still dark mirror water with delicate surface-tension micro-ripples
-        let ws = water_wave_sample(in.world_pos.xy, px_cm, 2.5, 0.16, 1.05, 0.12);
+        let ws = water_wave_sample(in.world_pos.xy, px_cm, 2.3, 0.14, 0.95, 0.10);
         wn = ws.normal;
         crest = 0.0;
     }
@@ -1130,17 +1127,17 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
         col = mix(col, dw_lit, duckweed_mask);
     }
 
-    // Wave-slope 3D diffuse contrast + luminous aquamarine subsurface scatter through backlit ocean swell crests
+    // Velvety liquid wave-slope shading + subtle translucent aquamarine subsurface scatter inside backlit swells
     let ndl_w = clamp(dot(wn, l), 0.0, 1.0);
-    let wave_shade = mix(0.76, 1.28, smoothstep(0.46, 0.94, ndl_w));
+    let wave_shade = mix(0.86, 1.16, smoothstep(0.54, 0.90, ndl_w));
     col *= mix(wave_shade, 1.0, duckweed_mask);
     if (water_kind == 1u) {
-        let sss_crest = smoothstep(0.58, 1.25, crest) * smoothstep(0.52, 0.94, ndl_w) * shadow * (1.0 - overcast * 0.75);
-        col += vec3<f32>(0.014, 0.088, 0.095) * sss_crest * 0.85;
+        let sss_crest = smoothstep(0.62, 1.28, crest) * smoothstep(0.56, 0.92, ndl_w) * shadow * (1.0 - overcast * 0.75);
+        col += vec3<f32>(0.009, 0.062, 0.072) * sss_crest * 0.70;
     }
 
     // -------------------------------------------------------------------------
-    // 11. Real Hardware RT Reflections + Physical Fresnel + Sparkling GGX Sun Glints
+    // 11. Real Hardware RT Reflections + Physical Fresnel + Silky Liquid Sun Sheen
     // -------------------------------------------------------------------------
     let ndv = max(dot(wn, v), 0.001);
     let ndh = max(dot(wn, h_vec), 0.0);
@@ -1160,34 +1157,34 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
         refl_res = trace_water_reflection(in.world_pos, r_dir, l, rough_sharp);
     }
 
-    // Physical Fresnel for sky reflection (keeps deep water rich & vivid, zero milky blotches!)
-    // + wave-facet horizon highlight + enhanced photographic clarity when reflecting real trees/cliffs/Dome!
-    let sky_fresnel = (fresnel_base + 0.36 * pow(clamp(1.0 - ndv, 0.0, 1.0), 1.45)) * refl_str;
-    let lake_geom_scale = select(1.0, mix(0.70, 1.28, lake_calm_mirror), water_kind == 2u);
+    // True physical Fresnel for sky reflection (velvety deep sapphire/emerald, zero metallic foil glare!)
+    // + enhanced photographic clarity when reflection rays hit real trees, piers, cliffs or Dome!
+    let sky_fresnel = (fresnel_base + 0.14 * pow(clamp(1.0 - ndv, 0.0, 1.0), 2.0)) * refl_str;
+    let lake_geom_scale = select(1.0, mix(0.72, 1.28, lake_calm_mirror), water_kind == 2u);
     let geom_fresnel = sky_fresnel + refl_res.a * refl_geom_boost * lake_geom_scale;
-    let fresnel = clamp(geom_fresnel * (1.0 - duckweed_mask), 0.0, 0.60);
+    let fresnel = clamp(geom_fresnel * (1.0 - duckweed_mask), 0.0, 0.56);
 
-    // Dual-lobe GGX solar glints: crisp sparkling wave-facet diamonds + silky sunlit swell sheen
+    // Restrained dual-lobe GGX liquid sheen: soft warm satin swell highlight + rare delicate close-up shimmer
     let clear_sun_w = shadow * (1.0 - overcast * 0.85) * (1.0 - duckweed_mask);
-    let sparkle_aa = smoothstep(90.0, 16.0, px_cm);
+    let sparkle_aa = smoothstep(32.0, 8.5, px_cm);
     let g_sharp = d_ggx(ndh, rough_sharp) * g_schlick_ggx(ndv, rough_sharp) * sparkle_aa;
     let g_broad = d_ggx(ndh, rough_broad) * g_schlick_ggx(ndv, rough_broad);
-    let raw_glint = (g_sharp * 0.0018 + g_broad * 0.0088) * cam.sun_color.rgb * glint_str * clear_sun_w;
-    // Soft HDR rolloff keeps sparkling glints luminous & jewel-like without harsh blowout
-    let sun_glints = raw_glint / (vec3<f32>(1.0) + raw_glint * 0.55);
+    let raw_glint = (g_sharp * 0.00075 + g_broad * 0.0038) * cam.sun_color.rgb * glint_str * clear_sun_w;
+    // Soft liquid rolloff keeps sun highlights natural & silky instead of metallic white foil splatter
+    let sun_glints = raw_glint / (vec3<f32>(1.0) + raw_glint * 1.15);
 
-    // Cool sky-tinted water shadow + Fresnel RT reflection + sparkling sun glints
+    // Cool sky-tinted water shadow + Fresnel RT reflection + liquid sun sheen
     let shadow_tint = mix(vec3<f32>(shadow_floor * 0.86, shadow_floor * 0.95, shadow_floor * 1.14), vec3<f32>(1.0), shadow);
     col = mix(col * shadow_tint, refl_res.rgb, fresnel) + sun_glints;
 
     // -------------------------------------------------------------------------
-    // 12. Open-Ocean Wind Whitecaps & Layered Frothy Shoreline Surf / River Froth
+    // 12. Rare Open-Ocean Wind Whitecaps & Layered Frothy Shoreline Surf / River Froth
     // -------------------------------------------------------------------------
-    if (water_kind == 1u && depth_m > 3.2 && ocean_exposure > 0.25) {
+    if (water_kind == 1u && depth_m > 3.5 && ocean_exposure > 0.35) {
         let wc_froth = organic_foam_froth(in.world_pos.xy, px_cm);
-        let wc_patch = quintic_noise(in.world_pos.xy * 0.0055 + vec2<f32>(3.7, 9.1));
-        let wc = smoothstep(0.95, 1.38, crest) * smoothstep(0.54, 0.86, wc_patch) * (0.35 + 0.65 * wc_froth) * ocean_exposure * 0.44;
-        let wc_col = vec3<f32>(0.90, 0.96, 1.00) * mix(0.50, 1.0, shadow);
+        let wc_patch = quintic_noise(in.world_pos.xy * 0.0045 + vec2<f32>(3.7, 9.1));
+        let wc = smoothstep(1.12, 1.48, crest) * smoothstep(0.62, 0.90, wc_patch) * (0.35 + 0.65 * wc_froth) * ocean_exposure * 0.24;
+        let wc_col = vec3<f32>(0.88, 0.95, 1.00) * mix(0.50, 1.0, shadow);
         col = mix(col, wc_col, wc);
     }
 

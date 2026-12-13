@@ -8,7 +8,7 @@ mod rt_pipeline;
 mod rt_scene;
 mod scene;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use encode::{
     EncodeOptions, OutputFormat, blit_downsample_2x2_quadrant, downsample_rgb8_box, load_tile_rgb8,
@@ -315,7 +315,7 @@ fn main() -> Result<()> {
     if cli.build_pyramid {
         let mf_path = cli.out.join("pyramid_manifest.json");
         let mut mf: PyramidManifestJson = serde_json::from_str(&std::fs::read_to_string(&mf_path)?)?;
-        build_pyramid_levels_from_disk(&cli.out, &mf, encode_opts, false)?;
+        build_pyramid_levels_from_disk(&cli.out, &mf, encode_opts, false, false)?;
         mf.total_bytes = dir_total_bytes(&cli.out.join("tiles"));
         std::fs::write(&mf_path, serde_json::to_string_pretty(&mf)?)?;
         println!(
@@ -726,8 +726,71 @@ fn run_pyramid_render(
         levels,
     };
 
-    // Write manifest upfront so the native Rust viewer can open live/partial pyramids immediately!
     let mf_path = cli.out.join("pyramid_manifest.json");
+    let tiles_dir = cli.out.join("tiles");
+    let partial_run = tx_min > 0 || ty_min > 0 || tx_max + 1 < grid || ty_max + 1 < grid;
+
+    // Detect stale/incompatible pyramids when render settings change (grid, tile_size, format, or bounds)
+    // so old zoom levels (e.g. a 75x75 z7 render) can NEVER poison a new 16x16 z4 render or --resume!
+    let mut effective_resume = cli.resume;
+    let existing_manifest: Option<PyramidManifestJson> = std::fs::read_to_string(&mf_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let layout_matches = existing_manifest.as_ref().is_some_and(|prev| {
+        prev.grid == grid
+            && prev.tile_size == tile_size
+            && prev.max_zoom == max_zoom
+            && prev.format.eq_ignore_ascii_case(&ext)
+            && (prev.world_min[0] - wx0).abs() < 10.0
+            && (prev.world_min[1] - wy0).abs() < 10.0
+            && (prev.world_max[0] - wx1).abs() < 10.0
+            && (prev.world_max[1] - wy1).abs() < 10.0
+    });
+
+    let must_wipe_stale = if tiles_dir.exists() {
+        if let Some(prev) = &existing_manifest {
+            if !layout_matches {
+                println!(
+                    "[Pyramid] Output layout changed (old {}x{}@{} z{} {} -> new {}x{}@{} z{} {}); clearing stale tiles/ and disabling --resume.",
+                    prev.grid,
+                    prev.grid,
+                    prev.tile_size,
+                    prev.max_zoom,
+                    prev.format,
+                    grid,
+                    grid,
+                    tile_size,
+                    max_zoom,
+                    ext
+                );
+                effective_resume = false;
+                true
+            } else {
+                !partial_run && !cli.resume
+            }
+        } else {
+            println!(
+                "[Pyramid] Found existing tiles/ without valid pyramid_manifest.json; clearing stale tiles/."
+            );
+            effective_resume = false;
+            true
+        }
+    } else {
+        false
+    };
+
+    if must_wipe_stale {
+        if tiles_dir.exists() {
+            std::fs::remove_dir_all(&tiles_dir)
+                .with_context(|| format!("Failed to clear stale {}", tiles_dir.display()))?;
+        }
+        let stale_ov = cli.out.join("overview.png");
+        if stale_ov.exists() {
+            let _ = std::fs::remove_file(&stale_ov);
+        }
+    }
+
+    // Write manifest upfront so the native Rust viewer can open live/partial pyramids immediately!
     std::fs::write(&mf_path, serde_json::to_string_pretty(&manifest)?)?;
 
     let events_on = cli.events_jsonl;
@@ -879,7 +942,7 @@ fn run_pyramid_render(
                                         }
                                         let fpath =
                                             pyramid_tile_path(&cli.out, max_zoom, tx, ty, &ext);
-                                        if cli.resume && fpath.exists() {
+                                        if effective_resume && fpath.exists() {
                                             skipped_leaf += 1;
                                             done_leaf += 1;
                                             m1_ok = false;
@@ -1012,7 +1075,7 @@ fn run_pyramid_render(
                                                 p3_key.1,
                                                 &ext,
                                             );
-                                            if !(cli.resume && p3_path.exists()) {
+                                            if !(effective_resume && p3_path.exists()) {
                                                 tx_enc
                                                     .send(PyrEncJob {
                                                         path: p3_path,
@@ -1032,7 +1095,7 @@ fn run_pyramid_render(
                                         p2_key.1,
                                         &ext,
                                     );
-                                    if !(cli.resume && p2_path.exists()) {
+                                    if !(effective_resume && p2_path.exists()) {
                                         tx_enc
                                             .send(PyrEncJob {
                                                 path: p2_path,
@@ -1052,7 +1115,7 @@ fn run_pyramid_render(
                                 p1_key.1,
                                 &ext,
                             );
-                            if !(cli.resume && p1_path.exists()) {
+                            if !(effective_resume && p1_path.exists()) {
                                 tx_enc
                                     .send(PyrEncJob {
                                         path: p1_path,
@@ -1234,7 +1297,7 @@ fn run_pyramid_render(
 
                                         let fpath =
                                             pyramid_tile_path(&cli.out, max_zoom, tx, ty, &ext);
-                                        if cli.resume && fpath.exists() {
+                                        if effective_resume && fpath.exists() {
                                             skipped_leaf += 1;
                                             done_leaf += 1;
                                             z_m1_complete = false;
@@ -1348,7 +1411,7 @@ fn run_pyramid_render(
                                             g7y,
                                             &ext,
                                         );
-                                        if !(cli.resume && p1_path.exists()) {
+                                        if !(effective_resume && p1_path.exists()) {
                                             tx_enc
                                                 .send(PyrEncJob {
                                                     path: p1_path,
@@ -1379,7 +1442,7 @@ fn run_pyramid_render(
                                 }
                                 let p2_path =
                                     pyramid_tile_path(&cli.out, max_zoom - 2, g6x, g6y, &ext);
-                                if !(cli.resume && p2_path.exists()) {
+                                if !(effective_resume && p2_path.exists()) {
                                     tx_enc
                                         .send(PyrEncJob {
                                             path: p2_path,
@@ -1404,7 +1467,7 @@ fn run_pyramid_render(
                 {
                     if let Some(p3) = z_m3_buf {
                         let p3_path = pyramid_tile_path(&cli.out, max_zoom - 3, bx, by, &ext);
-                        if !(cli.resume && p3_path.exists()) {
+                        if !(effective_resume && p3_path.exists()) {
                             tx_enc
                                 .send(PyrEncJob {
                                     path: p3_path,
@@ -1438,10 +1501,11 @@ fn run_pyramid_render(
         );
     }
 
-    // Build any missing parent tiles from z_{max-1} down to z0 in parallel (instant for z4..z0 and repairs --resume gaps!)
-    let partial_run = tx_min > 0 || ty_min > 0 || tx_max + 1 < grid || ty_max + 1 < grid;
+    // Rebuild upper parent levels z_{max-1}..z0 and overview.png whenever any leaf was rendered
+    // so stale parent tiles can never linger after partial re-renders or resumed updates!
     if !cli.skip_pyramid_build {
-        build_pyramid_levels_from_disk(&cli.out, &manifest, encode_opts, partial_run)?;
+        let overwrite_upper = rendered_leaf > 0;
+        build_pyramid_levels_from_disk(&cli.out, &manifest, encode_opts, partial_run, overwrite_upper)?;
     }
 
     manifest.total_bytes = dir_total_bytes(&cli.out.join("tiles"));
@@ -1473,6 +1537,7 @@ fn build_pyramid_levels_from_disk(
     manifest: &PyramidManifestJson,
     encode_opts: EncodeOptions,
     skip_empty_parents: bool,
+    overwrite_upper: bool,
 ) -> Result<()> {
     let dim = manifest.tile_size as usize;
     let ext = &manifest.format;
@@ -1486,7 +1551,7 @@ fn build_pyramid_levels_from_disk(
         for ty in 0..g {
             for tx in 0..g {
                 let p = pyramid_tile_path(out_dir, z, tx, ty, ext);
-                if !p.exists() {
+                if overwrite_upper || !p.exists() {
                     todo.push((tx, ty));
                 }
             }
@@ -1568,8 +1633,14 @@ fn build_pyramid_levels_from_disk(
                 .copy_from_slice(&canvas[r * canvas_dim * 3..r * canvas_dim * 3 + valid_px * 3]);
         }
         let ov_path = out_dir.join("overview.png");
-        save_png_rgb8(&ov_path, &cropped, valid_px as u32, valid_px as u32)?;
-        println!("[Pyramid] Wrote {} ({valid_px}x{valid_px})", ov_path.display());
+        if valid_px > 2400 {
+            let ds = downsample_rgb8_box(&cropped, valid_px, 2048);
+            save_png_rgb8(&ov_path, &ds, 2048, 2048)?;
+            println!("[Pyramid] Wrote {} (2048x2048)", ov_path.display());
+        } else {
+            save_png_rgb8(&ov_path, &cropped, valid_px as u32, valid_px as u32)?;
+            println!("[Pyramid] Wrote {} ({valid_px}x{valid_px})", ov_path.display());
+        }
     } else {
         let z0_path = pyramid_tile_path(out_dir, 0, 0, 0, ext);
         if z0_path.exists() {

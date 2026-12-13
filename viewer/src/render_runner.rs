@@ -158,6 +158,8 @@ pub struct RenderConfig {
     pub resume: bool,
     pub device_id: String,
     pub auto_build_pyramid: bool,
+    /// True once the user manually edits or browses a custom Output folder path
+    pub out_dir_customized: bool,
 }
 
 impl RenderConfig {
@@ -199,7 +201,29 @@ impl RenderConfig {
             resume: true,
             device_id: "auto".to_string(),
             auto_build_pyramid: true,
+            out_dir_customized: false,
         }
+    }
+
+    /// Updates `out_dir` automatically when the user changes Scene, Grid, or Tile size
+    /// (unless they explicitly typed or browsed a custom output directory), preventing
+    /// incompatible grid/tile_size renders from clobbering `output/gateway_z7`.
+    pub fn sync_default_out_dir(&mut self, repo_root: &Path) {
+        if self.out_dir_customized {
+            return;
+        }
+        let scene_slug = self
+            .scene_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("gateway");
+        let folder = if self.grid == 75 && self.tile_size == 2048 {
+            format!("{scene_slug}_z7")
+        } else {
+            format!("{scene_slug}_{}x{}_{}", self.grid, self.grid, self.tile_size)
+        };
+        self.out_dir = repo_root.join("output").join(folder);
     }
 
     pub fn encode_options(&self) -> EncodeOptions {

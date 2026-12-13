@@ -190,7 +190,8 @@ fn path_row(
     browse: &mut FileBrowserModal,
     target: BrowseTarget,
     mode: BrowseMode,
-) {
+) -> bool {
+    let mut edited = false;
     let row_w = ui.max_rect().width().min(ui.available_width());
     let spacing = ui.spacing().item_spacing.x;
     let label_w = 56.0;
@@ -210,6 +211,7 @@ fn path_row(
             .changed()
         {
             *path = PathBuf::from(s);
+            edited = true;
         }
         if ui
             .add_sized(egui::vec2(browse_w, 20.0), egui::Button::new("Browse").small())
@@ -218,6 +220,7 @@ fn path_row(
             browse.open_for(target, mode, label, path);
         }
     });
+    edited
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -785,28 +788,34 @@ fn draw_render_tab(
                     |ui| {
                         for sc in discovered_scenes {
                             let lbl = sc.file_name().and_then(|s| s.to_str()).unwrap_or("scene");
-                            ui.selectable_value(&mut cfg.scene_dir, sc.clone(), lbl);
+                            if ui.selectable_value(&mut cfg.scene_dir, sc.clone(), lbl).clicked() {
+                                cfg.sync_default_out_dir(&tools.repo_root);
+                            }
                         }
                     },
                 );
             });
         }
-        path_row(
+        if path_row(
             ui,
             "Scene:",
             &mut cfg.scene_dir,
             browser,
             BrowseTarget::RenderSceneDir,
             BrowseMode::Directory,
-        );
-        path_row(
+        ) {
+            cfg.sync_default_out_dir(&tools.repo_root);
+        }
+        if path_row(
             ui,
             "Output:",
             &mut cfg.out_dir,
             browser,
             BrowseTarget::RenderOutDir,
             BrowseMode::Directory,
-        );
+        ) {
+            cfg.out_dir_customized = true;
+        }
     });
 
     // 3. Resolution, Ray Tracing & Quality
@@ -838,6 +847,7 @@ fn draw_render_tab(
                             cfg.grid_preset = preset;
                             if let Some(g) = preset.grid_value() {
                                 cfg.grid = g;
+                                cfg.sync_default_out_dir(&tools.repo_root);
                             }
                         }
                     }
@@ -848,14 +858,18 @@ fn draw_render_tab(
         if cfg.grid_preset == GridPreset::Custom {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Custom Grid N x N:").small());
-                ui.add(egui::DragValue::new(&mut cfg.grid).range(1..=128));
+                if ui.add(egui::DragValue::new(&mut cfg.grid).range(1..=128)).changed() {
+                    cfg.sync_default_out_dir(&tools.repo_root);
+                }
             });
         }
 
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Tile px:").small());
             for sz in [1024u32, 2048, 4096] {
-                ui.selectable_value(&mut cfg.tile_size, sz, format!("{sz}"));
+                if ui.selectable_value(&mut cfg.tile_size, sz, format!("{sz}")).clicked() {
+                    cfg.sync_default_out_dir(&tools.repo_root);
+                }
             }
         });
 

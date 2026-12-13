@@ -23,11 +23,49 @@ struct DecodeReq {
 
 struct DecodeResp {
     key: TileKey,
-    width: u32,
-    height: u32,
-    rgba: Option<Vec<u8>>, // None => file missing or decode error
+    mips: Option<Vec<(u32, u32, Vec<u8>)>>, // Full RGBA8 mip chain (mip 0..N); None => missing/error
     replace: bool,
     source_epoch: u64,
+}
+
+/// Generates a clean 2x2 box-filter RGBA8 mipmap chain on the background worker thread
+/// so zoomed-out 2K/4K live tiles filter silky-smoothly with zero aliasing snow!
+fn build_rgba8_mip_chain(w: u32, h: u32, rgba: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut mips = Vec::with_capacity(8);
+    let mut cw = w;
+    let mut ch = h;
+    mips.push((cw, ch, rgba));
+    while cw > 32 && ch > 32 && mips.len() < 8 {
+        let nw = (cw / 2).max(1);
+        let nh = (ch / 2).max(1);
+        let prev = &mips.last().unwrap().2;
+        let pw = cw as usize;
+        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        for y in 0..nh as usize {
+            let sy = y * 2;
+            let sy1 = (sy + 1).min(ch as usize - 1);
+            for x in 0..nw as usize {
+                let sx = x * 2;
+                let sx1 = (sx + 1).min(cw as usize - 1);
+                let i00 = (sy * pw + sx) * 4;
+                let i10 = (sy * pw + sx1) * 4;
+                let i01 = (sy1 * pw + sx) * 4;
+                let i11 = (sy1 * pw + sx1) * 4;
+                let d = (y * nw as usize + x) * 4;
+                for c in 0..4 {
+                    let s = prev[i00 + c] as u32
+                        + prev[i10 + c] as u32
+                        + prev[i01 + c] as u32
+                        + prev[i11 + c] as u32;
+                    next[d + c] = ((s + 2) >> 2) as u8;
+                }
+            }
+        }
+        cw = nw;
+        ch = nh;
+        mips.push((cw, ch, next));
+    }
+    mips
 }
 
 pub struct GpuTile {
@@ -116,9 +154,7 @@ impl TileCache {
                     {
                         let _ = tx.send(DecodeResp {
                             key: req.key,
-                            width: 0,
-                            height: 0,
-                            rgba: None,
+                            mips: None,
                             replace: false,
                             source_epoch: req.source_epoch,
                         });
@@ -127,31 +163,26 @@ impl TileCache {
                     if !req.path.is_file() {
                         let _ = tx.send(DecodeResp {
                             key: req.key,
-                            width: 0,
-                            height: 0,
-                            rgba: None,
+                            mips: None,
                             replace: req.priority,
                             source_epoch: req.source_epoch,
                         });
                         continue;
                     }
                     match decode_rgba8(&req.path) {
-                        Ok((w, h, rgba)) => {
+                        Ok((w, h, rgba)) if w > 0 && h > 0 => {
+                            let mips = build_rgba8_mip_chain(w, h, rgba);
                             let _ = tx.send(DecodeResp {
                                 key: req.key,
-                                width: w,
-                                height: h,
-                                rgba: Some(rgba),
+                                mips: Some(mips),
                                 replace: req.priority,
                                 source_epoch: req.source_epoch,
                             });
                         }
-                        Err(_) => {
+                        _ => {
                             let _ = tx.send(DecodeResp {
                                 key: req.key,
-                                width: 0,
-                                height: 0,
-                                rgba: None,
+                                mips: None,
                                 replace: req.priority,
                                 source_epoch: req.source_epoch,
                             });
@@ -323,7 +354,8 @@ impl TileCache {
         if w == 0 || h == 0 {
             return false;
         }
-        self.insert_rgba_tile(device, queue, key, w, h, &rgba, true);
+        let mips = build_rgba8_mip_chain(w, h, rgba);
+        self.insert_rgba_mips(device, queue, key, &mips, true);
         if let Some(t) = self.resident.get_mut(&key) {
             t.loaded_at = Instant::now() - std::time::Duration::from_secs(2);
         }
@@ -348,7 +380,7 @@ impl TileCache {
                 continue;
             }
             self.in_flight.remove(&resp.key);
-            let Some(rgba) = resp.rgba else {
+            let Some(mips) = resp.mips else {
                 // Only cache as missing if file genuinely does not exist on disk
                 if !self
                     .source
@@ -359,36 +391,26 @@ impl TileCache {
                 }
                 continue;
             };
-            if resp.width == 0 || resp.height == 0 {
+            if mips.is_empty() || mips[0].0 == 0 || mips[0].1 == 0 {
                 continue;
             }
             if !resp.replace && self.resident.contains_key(&resp.key) {
                 continue;
             }
 
-            self.insert_rgba_tile(
-                device,
-                queue,
-                resp.key,
-                resp.width,
-                resp.height,
-                &rgba,
-                resp.replace,
-            );
+            self.insert_rgba_mips(device, queue, resp.key, &mips, resp.replace);
             uploaded += 1;
             any_change = true;
         }
         any_change
     }
 
-    fn insert_rgba_tile(
+    fn insert_rgba_mips(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         key: TileKey,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
+        mips: &[(u32, u32, Vec<u8>)],
         replace: bool,
     ) {
         if replace {
@@ -397,7 +419,8 @@ impl TileCache {
                 old.texture.destroy();
             }
         }
-        let tex_bytes = (width as u64) * (height as u64) * 4;
+        let (width, height, _) = mips[0];
+        let tex_bytes: u64 = mips.iter().map(|(_, _, b)| b.len() as u64).sum();
         self.evict_to_fit(tex_bytes);
 
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -407,32 +430,34 @@ impl TileCache {
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: mips.len() as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        for (lvl, (mw, mh, data)) in mips.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: lvl as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(*mw * 4),
+                    rows_per_image: Some(*mh),
+                },
+                wgpu::Extent3d {
+                    width: *mw,
+                    height: *mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("map_tile_bg"),

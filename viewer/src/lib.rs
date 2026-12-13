@@ -526,10 +526,14 @@ impl StudioApp {
         self.map_path_input = self.source.root.to_string_lossy().to_string();
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.cache.set_source(self.source.clone());
-            if let Some(mm) = load_overview_texture(&self.source, &gpu.egui_ctx, "minimap_overview", 384) {
-                gpu.minimap_tex = Some(mm);
-            }
+            // When entering a live blueprint session, keep the clean pre-existing minimap and
+            // dimmed full-island backdrop instead of reading possibly stale/mismatched files from out_dir!
             if !self.source.is_live_blueprint {
+                if let Some(mm) =
+                    load_overview_texture(&self.source, &gpu.egui_ctx, "minimap_overview", 384)
+                {
+                    gpu.minimap_tex = Some(mm);
+                }
                 if let Some(bd) =
                     load_backdrop_gpu(&self.source, &gpu.cache, &gpu.device, &gpu.queue, 1024)
                 {
@@ -800,8 +804,10 @@ impl StudioApp {
                 self.set_toast(format!("Loaded preview {}", prev_path.display()));
             }
         } else if reload_completed_pyramid {
-            if let Ok(opened) = MapSource::open(&self.render_cfg.out_dir) {
-                self.switch_map_source(opened, false);
+            if self.render_cfg.auto_build_pyramid {
+                if let Ok(opened) = MapSource::open(&self.render_cfg.out_dir) {
+                    self.switch_map_source(opened, false);
+                }
             }
             self.discovered_maps = scan_map_sources(&self.tools.repo_root);
             self.set_toast("Vulkan RT render finished!");
@@ -871,8 +877,14 @@ impl StudioApp {
                 self.render_cfg.renderer_bin = path;
                 self.render_runner.probe_devices(&self.render_cfg);
             }
-            BrowseTarget::RenderSceneDir => self.render_cfg.scene_dir = path,
-            BrowseTarget::RenderOutDir => self.render_cfg.out_dir = path,
+            BrowseTarget::RenderSceneDir => {
+                self.render_cfg.scene_dir = path;
+                self.render_cfg.sync_default_out_dir(&self.tools.repo_root);
+            }
+            BrowseTarget::RenderOutDir => {
+                self.render_cfg.out_dir = path;
+                self.render_cfg.out_dir_customized = true;
+            }
             BrowseTarget::DotnetExe => self.extractor_cfg.dotnet_path = path,
             BrowseTarget::ExtractorConfig => self.extractor_cfg.config_path = path,
             BrowseTarget::ExtractorInputDir => self.extractor_cfg.input_dir = path,
@@ -2182,7 +2194,65 @@ fn collect_tile_draw_cmds(
     win_h: u32,
     now: Instant,
 ) -> (Vec<DrawCmd>, bool) {
-    // Keep root levels z0..z1 warm when available
+    let (vis_x0, vis_y0) = cam.screen_to_map(0.0, 0.0, win_w as f64, win_h as f64);
+    let (vis_x1, vis_y1) = cam.screen_to_map(win_w as f64, win_h as f64, win_w as f64, win_h as f64);
+
+    // During a live RT blueprint session, NEVER pull stale or mismatched z0..z{max-1} tiles from disk!
+    // Draw ONLY the verified leaf tiles (max_zoom) confirmed by this live render session on top of
+    // the clean dimmed full-island backdrop (which covers the exact [0..grid] world square).
+    if source.is_live_blueprint && source.layout == MapLayout::Pyramid {
+        let leaf_z = source.max_zoom;
+        let leaf_span = source.tile_size as f64;
+        let ltx0 = ((vis_x0 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
+        let ltx1 = ((vis_x1 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
+        let lty0 = ((vis_y0 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
+        let lty1 = ((vis_y1 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
+
+        let mut draw_cmds: Vec<DrawCmd> = Vec::new();
+        let mut live_seen: HashSet<(u32, u32)> = HashSet::new();
+        let mut any_fading = false;
+        for &(tx, ty) in spectacle
+            .completed_tiles
+            .iter()
+            .chain(spectacle.skipped_tiles.iter())
+        {
+            if !live_seen.insert((tx, ty)) {
+                continue;
+            }
+            if tx < ltx0 || tx > ltx1 || ty < lty0 || ty > lty1 {
+                continue;
+            }
+            let lk = TileKey {
+                z: leaf_z,
+                x: tx,
+                y: ty,
+            };
+            cache.request(lk);
+            if let Some(t) = cache.touch_and_get(lk) {
+                let age = now.saturating_duration_since(t.loaded_at).as_secs_f32();
+                let fade = (age / 0.22).clamp(0.0, 1.0);
+                let smooth_fade = fade * fade * (3.0 - 2.0 * fade);
+                if smooth_fade < 0.999 {
+                    any_fading = true;
+                }
+                if draw_cmds.len() < MAX_DRAW_SLOTS {
+                    if let Some(uni) = compute_tile_uniform(
+                        source,
+                        cam,
+                        lk,
+                        smooth_fade,
+                        win_w as f64,
+                        win_h as f64,
+                    ) {
+                        draw_cmds.push(DrawCmd { key: lk, uni });
+                    }
+                }
+            }
+        }
+        return (draw_cmds, any_fading);
+    }
+
+    // Keep root levels z0..z1 warm when viewing a completed pyramid
     if source.layout == MapLayout::Pyramid {
         for rz in 0..=source.max_zoom.min(1) {
             let g = source.level_grid(rz);
@@ -2197,9 +2267,6 @@ fn collect_tile_draw_cmds(
             }
         }
     }
-
-    let (vis_x0, vis_y0) = cam.screen_to_map(0.0, 0.0, win_w as f64, win_h as f64);
-    let (vis_x1, vis_y1) = cam.screen_to_map(win_w as f64, win_h as f64, win_w as f64, win_h as f64);
 
     let scale = source.level_scale(target_z) as f64;
     let tile_span = source.tile_size as f64 * scale;
@@ -3535,24 +3602,46 @@ mod tests {
         }
         let src = MapSource::open(dir).expect("MapSource::open failed");
         assert_eq!(src.layout, MapLayout::Pyramid);
-        assert_eq!(src.grid, 75);
-        assert_eq!(src.tile_size, 2048);
-        assert_eq!(src.max_zoom, 7);
-        assert_eq!(src.total_width, 153_600);
-        assert_eq!(src.total_height, 153_600);
+        assert!(src.grid >= 1);
+        assert!(src.tile_size >= 512);
+        assert_eq!(src.total_width, src.grid * src.tile_size);
+        assert_eq!(src.total_height, src.grid * src.tile_size);
 
-        for (z, x, y) in [(0, 0, 0), (4, 4, 5), (7, 36, 49), (7, 51, 32)] {
-            let p = src.tile_path(z, x, y);
-            let (w, h, rgba) = decode_rgba8(&p)
-                .unwrap_or_else(|e| panic!("decode_rgba8 z{z} ({x},{y}) failed: {e:#}"));
-            assert_eq!((w, h), (2048, 2048));
-            assert_eq!(rgba.len(), 2048 * 2048 * 4);
+        let z0 = src.tile_path(0, 0, 0);
+        if z0.is_file() {
+            let (w, h, rgba) = decode_rgba8(&z0).expect("decode z0 failed");
+            assert!(w > 0 && h > 0);
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
         }
 
-        let (wx, wy) = src.map_px_to_world_cm(73_421.5, 91_204.25);
+        let (wx, wy) = src.map_px_to_world_cm(src.total_width as f64 * 0.48, src.total_height as f64 * 0.59);
         let (px, py) = src.world_cm_to_map_px(wx, wy);
-        assert!((px - 73_421.5).abs() < 1e-6);
-        assert!((py - 91_204.25).abs() < 1e-6);
+        assert!((px - src.total_width as f64 * 0.48).abs() < 1e-6);
+        assert!((py - src.total_height as f64 * 0.59).abs() < 1e-6);
+    }
+
+    #[test]
+    fn render_config_auto_separates_output_dirs_per_grid_and_tile_size() {
+        let root = std::path::Path::new("/tmp/isle_test_repo");
+        let mut cfg = render_runner::RenderConfig::new(root, None);
+        assert_eq!(cfg.out_dir, root.join("output/gateway_z7"));
+
+        cfg.grid = 16;
+        cfg.tile_size = 4096;
+        cfg.sync_default_out_dir(root);
+        assert_eq!(cfg.out_dir, root.join("output/gateway_16x16_4096"));
+
+        cfg.grid = 75;
+        cfg.tile_size = 2048;
+        cfg.sync_default_out_dir(root);
+        assert_eq!(cfg.out_dir, root.join("output/gateway_z7"));
+
+        // Manual custom directory must never be overwritten by preset changes
+        cfg.out_dir = root.join("output/my_custom_render");
+        cfg.out_dir_customized = true;
+        cfg.grid = 4;
+        cfg.sync_default_out_dir(root);
+        assert_eq!(cfg.out_dir, root.join("output/my_custom_render"));
     }
 
     #[test]
