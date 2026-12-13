@@ -799,7 +799,7 @@ fn draw_cycles_tab(
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Exposure:").small());
             if ui
-                .add(egui::Slider::new(&mut cfg.exposure, -2.0..=2.0).suffix(" EV"))
+                .add(egui::Slider::new(&mut cfg.exposure, -3.0..=2.0).suffix(" EV"))
                 .changed()
             {
                 cfg.lighting_preset = LightingPreset::Custom;

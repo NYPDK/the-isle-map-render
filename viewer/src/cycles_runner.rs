@@ -71,14 +71,13 @@ impl LightingPreset {
         }
     }
 
-    /// Default (sun_elevation_deg, sun_azimuth_deg, exposure_ev)
+    /// Default (sun_elevation_deg, sun_azimuth_deg, exposure_ev) calibrated to blender_renderer/presets.json
     pub fn defaults(self) -> (f32, f32, f32) {
         match self {
-            LightingPreset::Reference => (42.0, 145.0, 0.0),
-            LightingPreset::GoldenHour => (16.0, 250.0, 0.2),
-            LightingPreset::Dramatic => (24.0, 125.0, -0.15),
-            LightingPreset::Overcast => (58.0, 160.0, 0.15),
-            LightingPreset::Custom => (42.0, 145.0, 0.0),
+            LightingPreset::Reference | LightingPreset::Custom => (47.0, 225.0, -1.22),
+            LightingPreset::GoldenHour => (19.0, 240.0, -0.58),
+            LightingPreset::Dramatic => (28.0, 215.0, -1.00),
+            LightingPreset::Overcast => (56.0, 225.0, -0.88),
         }
     }
 }
@@ -359,6 +358,7 @@ fn parse_device_value(val: &serde_json::Value, idx: usize) -> Option<GpuDeviceIn
         .unwrap_or_else(|| format!("{backend}:{idx}"));
     let explicit_igpu = obj
         .get("is_igpu")
+        .or_else(|| obj.get("is_integrated"))
         .or_else(|| obj.get("integrated"))
         .or_else(|| obj.get("igpu"))
         .and_then(|v| v.as_bool());

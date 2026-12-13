@@ -3221,15 +3221,21 @@ mod tests {
 
     #[test]
     fn parses_all_cycles_jsonl_events_and_devices() {
-        let dev_line = r#"@@ISLE_EVENT@@ {"event":"devices","devices":[{"id":"HIP:0","name":"AMD Radeon RX 9070 XT","backend":"HIP","is_discrete":true,"is_igpu":false,"recommended":true},{"id":"HIP:1","name":"AMD Ryzen 7 7800X3D Radeon Graphics","backend":"HIP"}]}"#;
+        let dev_line = r#"@@ISLE_EVENT@@ {"event":"devices","devices":[{"id":"HIP:0","name":"AMD Radeon RX 9070 XT","backend":"HIP","is_discrete":true,"is_integrated":false,"recommended":true},{"id":"HIP:1","name":"Custom Integrated Device","backend":"HIP","is_discrete":false,"is_integrated":true}]}"#;
         match parse_event_line(dev_line).expect("devices event") {
             CyclesEvent::Devices { devices } => {
                 assert_eq!(devices.len(), 2);
                 assert!(devices[0].is_discrete && !devices[0].is_igpu && devices[0].recommended);
-                assert!(devices[1].is_igpu, "Ryzen Radeon Graphics must be flagged as iGPU");
+                assert!(devices[1].is_igpu, "is_integrated=true must map to is_igpu");
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        // Verify LightingPreset defaults match blender_renderer/presets.json exactly
+        assert_eq!(cycles_runner::LightingPreset::Reference.defaults(), (47.0, 225.0, -1.22));
+        assert_eq!(cycles_runner::LightingPreset::GoldenHour.defaults(), (19.0, 240.0, -0.58));
+        assert_eq!(cycles_runner::LightingPreset::Dramatic.defaults(), (28.0, 215.0, -1.00));
+        assert_eq!(cycles_runner::LightingPreset::Overcast.defaults(), (56.0, 225.0, -0.88));
 
         // Plain JSON array fallback for --list-devices
         let raw_arr = r#"[{"id":"OPTIX:0","name":"NVIDIA GeForce RTX 4090","type":"OPTIX","use":true}]"#;
