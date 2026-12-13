@@ -166,17 +166,51 @@ internal static class Program
         return provider;
     }
 
+    private static string NormalizeUserPath(string raw)
+    {
+        var expanded = Environment.ExpandEnvironmentVariables(raw.Trim());
+        if (expanded.StartsWith("~/", StringComparison.Ordinal) || expanded.StartsWith("~\\", StringComparison.Ordinal))
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(home))
+                expanded = Path.Combine(home, expanded[2..]);
+        }
+        return expanded
+            .Replace('\\', Path.DirectorySeparatorChar)
+            .Replace('/', Path.DirectorySeparatorChar);
+    }
+
     private static ExtractorConfig LoadConfig(string configPath)
     {
-        var fullConfigPath = Path.GetFullPath(configPath);
+        var fullConfigPath = Path.GetFullPath(NormalizeUserPath(configPath));
+        if (!File.Exists(fullConfigPath))
+            throw new FileNotFoundException($"Extractor config not found: {fullConfigPath}. Copy MapAES/keys_and_mappings.example.json to MapAES/keys_and_mappings.json and configure it.", fullConfigPath);
+
         var configDir = Path.GetDirectoryName(fullConfigPath)!;
         using var doc = JsonDocument.Parse(File.ReadAllText(fullConfigPath));
         var root = doc.RootElement;
-        var gameDir = root.GetProperty("gameDir").GetString()!;
-        var aesHex = root.GetProperty("aesKey").GetProperty("hex").GetString()!;
-        var usmapFile = root.GetProperty("usmap").GetProperty("file").GetString()!;
-        var usmapPath = Path.Combine(configDir, usmapFile);
+        var gameDir = NormalizeUserPath(root.GetProperty("gameDir").GetString()!);
+        var aesHex = root.GetProperty("aesKey").GetProperty("hex").GetString()!.Trim();
+        var usmapFile = NormalizeUserPath(root.GetProperty("usmap").GetProperty("file").GetString()!);
+        var usmapPath = Path.GetFullPath(Path.Combine(configDir, usmapFile));
+        if (!File.Exists(usmapPath))
+            throw new FileNotFoundException($"UE mappings (.usmap) file not found: {usmapPath}", usmapPath);
+
         var paksDir = Path.Combine(gameDir, "TheIsle", "Content", "Paks");
+        if (!Directory.Exists(paksDir))
+        {
+            if (Directory.Exists(gameDir) &&
+                (Directory.EnumerateFiles(gameDir, "*.pak").Any() || Directory.EnumerateFiles(gameDir, "*.utoc").Any()))
+            {
+                paksDir = gameDir;
+            }
+            else
+            {
+                throw new DirectoryNotFoundException(
+                    $"Game Paks directory not found at '{paksDir}' (or directly in '{gameDir}'). Check gameDir in {fullConfigPath}.");
+            }
+        }
+
         return new ExtractorConfig(gameDir, paksDir, aesHex, usmapPath);
     }
 
@@ -196,7 +230,7 @@ internal static class Program
         Console.WriteLine("Commands:");
         Console.WriteLine("  list-maps              List available maps in the game paks");
         Console.WriteLine("  inspect-deep           Inspect landscape, water, data layers, and FastGeo");
-        Console.WriteLine("  extract                Extract full map scene bundle for the Rust renderer");
+        Console.WriteLine("  extract                Extract full map scene bundle for Cycles rendering and export");
         Console.WriteLine("  extract-collision      Extract UE5 Pawn collision geometry bundle for NavMesh");
         Console.WriteLine("  export-open            Convert an extracted scene bundle to open formats (PNG, GLB/OBJ, CSV/JSONL)");
         Console.WriteLine("  export-collision-open  Convert an extracted collision bundle to open formats (GLB/OBJ, CSV/JSONL)");
