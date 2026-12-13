@@ -208,19 +208,19 @@ if (Test-Path $BlenderRendererSrc) {
     New-Item -ItemType Directory -Path $BlenderRendererDst -Force | Out-Null
 
     $ExcludedExts = @(".pyc", ".pyo", ".blend1", ".blend2", ".blend@")
-    Get-ChildItem -Path $BlenderRendererSrc -Recurse -File | Where-Object {
-        $ext = $_.Extension.ToLowerInvariant()
-        ($_.FullName -notmatch '[\\/]__pycache__[\\/]') -and
-        ($ExcludedExts -notcontains $ext) -and
-        ($ext -ne ".blend" -or $_.FullName -match '[\\/]templates[\\/]')
-    } | ForEach-Object {
+    Get-ChildItem -Path $BlenderRendererSrc -Recurse -File | ForEach-Object {
         $rel = $_.FullName.Substring($BlenderRendererSrc.Length).TrimStart('\').TrimStart('/')
-        $dstPath = Join-Path $BlenderRendererDst $rel
-        $dstParent = Split-Path -Parent $dstPath
-        if (-not (Test-Path $dstParent)) {
-            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        $ext = $_.Extension.ToLowerInvariant()
+        $inPyCache = $rel -match '(^|[\\/])__pycache__([\\/]|$)'
+        $inTemplates = $rel -match '(^|[\\/])templates[\\/]'
+        if (-not $inPyCache -and ($ExcludedExts -notcontains $ext) -and ($ext -ne ".blend" -or $inTemplates)) {
+            $dstPath = Join-Path $BlenderRendererDst $rel
+            $dstParent = Split-Path -Parent $dstPath
+            if (-not (Test-Path $dstParent)) {
+                New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+            }
+            Copy-Item -Path $_.FullName -Destination $dstPath -Force
         }
-        Copy-Item -Path $_.FullName -Destination $dstPath -Force
     }
     Write-Host "  + blender_renderer\ scripts"
 } else {
