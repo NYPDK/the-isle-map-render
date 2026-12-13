@@ -984,12 +984,16 @@ def create_ocean_plane(
     half = span * 0.5
 
     mesh = bpy.data.meshes.new("Gateway_Ocean_Mesh")
+    # Place the endless ocean plane at UE5's native wk=1 ocean mesh Z (~202.04 m, 6 cm below
+    # Landscape OceanHeight 202.10 m) so sea-level swamps (wk=3, 202.08..202.10 m) and low
+    # tidal river mouths (wk=4, 202.07+ m) sit cleanly above it without z-fighting or occlusion.
+    ocean_plane_z = gw.ocean_z_m - 0.06
     verts = np.array(
         [
-            [cx - half, cy - half, gw.ocean_z_m],
-            [cx + half, cy - half, gw.ocean_z_m],
-            [cx + half, cy + half, gw.ocean_z_m],
-            [cx - half, cy + half, gw.ocean_z_m],
+            [cx - half, cy - half, ocean_plane_z],
+            [cx + half, cy - half, ocean_plane_z],
+            [cx + half, cy + half, ocean_plane_z],
+            [cx - half, cy + half, ocean_plane_z],
         ],
         dtype=np.float32,
     )
@@ -1004,7 +1008,9 @@ def create_ocean_plane(
 
     mesh.materials.append(build_ocean_material(gw, mlib))
     obj = bpy.data.objects.new("Gateway_Endless_Ocean", mesh)
-    obj.visible_shadow = False
+    # Keep visible_shadow=True so Cycles evaluates the ocean Is Shadow Ray branch
+    # for noise-free sun-aligned underwater caustics on reefs and shallow beaches.
+    obj.visible_shadow = True
     ocean_col.objects.link(obj)
     return obj
 
@@ -1392,7 +1398,12 @@ def populate_block_scene(
             else:
                 cat = "Structures"
 
-            casts_shadow = bool(fl & FLAG_CAST_SHADOW) and (p_mat not in gw.no_shadow_decal_mats) and (cat != "Water")
+            # Keep visible_shadow=True on rivers/lakes/swamps so shadow-ray caustics project
+            # cleanly onto sunlit riverbeds and lake shallows (and vanish under tree shadows).
+            if cat == "Water":
+                casts_shadow = True
+            else:
+                casts_shadow = bool(fl & FLAG_CAST_SHADOW) and (p_mat not in gw.no_shadow_decal_mats)
             gkey = (is_sp, mid, eff_ov, cat, casts_shadow)
             groups.setdefault(gkey, []).append(rec_i)
 

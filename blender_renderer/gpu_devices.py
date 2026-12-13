@@ -299,7 +299,7 @@ def configure_cycles_render_settings(
     samples: int,
     exposure: float,
     look: str = "AgX - Medium High Contrast",
-    max_bounces: int = 8,
+    max_bounces: int = 10,
     persistent_data: bool = True,
     use_gpu: bool = True,
     color_mode: str = "RGB",
@@ -321,9 +321,9 @@ def configure_cycles_render_settings(
 
     scene.cycles.samples = max(1, int(samples))
     scene.cycles.use_adaptive_sampling = True
-    scene.cycles.adaptive_threshold = 0.014 if samples >= 96 else (0.022 if samples >= 48 else 0.032)
+    scene.cycles.adaptive_threshold = 0.012 if samples >= 64 else (0.016 if samples >= 40 else 0.024)
     if hasattr(scene.cycles, "adaptive_min_samples"):
-        scene.cycles.adaptive_min_samples = max(8, min(samples, samples // 4))
+        scene.cycles.adaptive_min_samples = max(12, min(samples, samples // 3))
 
     scene.cycles.use_denoising = True
     scene.cycles.denoiser = "OPENIMAGEDENOISE"
@@ -342,11 +342,11 @@ def configure_cycles_render_settings(
 
     scene.cycles.max_bounces = max_bounces
     scene.cycles.diffuse_bounces = 4
-    scene.cycles.glossy_bounces = 4
-    scene.cycles.transmission_bounces = 6
+    scene.cycles.glossy_bounces = 6
+    scene.cycles.transmission_bounces = 8
     scene.cycles.volume_bounces = 0
     scene.cycles.transparent_max_bounces = 32
-    scene.cycles.sample_clamp_direct = 15.0
+    scene.cycles.sample_clamp_direct = 12.0
     scene.cycles.sample_clamp_indirect = 8.0
 
     # Keep pixel filtering consistent across tile borders (Blackman-Harris 1.5px).

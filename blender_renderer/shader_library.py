@@ -1138,6 +1138,430 @@ class MaterialLibrary:
         nt.links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
 
     # -------------------------------------------------------------------------
+    # Physically Based Cycles RT Water Optical Building Blocks (100% World-Space)
+    # -------------------------------------------------------------------------
+
+    def _domain_warp_pos(
+        self,
+        nt,
+        pos_sock,
+        warp_scale: float,
+        warp_amp: float,
+        detail: float = 2.5,
+    ):
+        """Organically domain-warp world XY coordinates so waves & caustics curve naturally."""
+        wn = nt.nodes.new("ShaderNodeTexNoise")
+        wn.inputs["Scale"].default_value = warp_scale
+        wn.inputs["Detail"].default_value = detail
+        wn.inputs["Roughness"].default_value = 0.50
+        nt.links.new(pos_sock, wn.inputs["Vector"])
+
+        sub_half = nt.nodes.new("ShaderNodeVectorMath")
+        sub_half.operation = "SUBTRACT"
+        nt.links.new(wn.outputs["Color"], sub_half.inputs[0])
+        sub_half.inputs[1].default_value = (0.5, 0.5, 0.5)
+
+        scale_w = nt.nodes.new("ShaderNodeVectorMath")
+        scale_w.operation = "SCALE"
+        nt.links.new(sub_half.outputs["Vector"], scale_w.inputs[0])
+        scale_w.inputs["Scale"].default_value = warp_amp
+
+        add_p = nt.nodes.new("ShaderNodeVectorMath")
+        add_p.operation = "ADD"
+        nt.links.new(pos_sock, add_p.inputs[0])
+        nt.links.new(scale_w.outputs["Vector"], add_p.inputs[1])
+        return add_p.outputs["Vector"]
+
+    def _aniso_wave_octave(
+        self,
+        nt,
+        vec_sock,
+        angle_deg: float,
+        scale_x: float,
+        scale_y: float,
+        detail: float,
+        roughness: float,
+        distortion: float = 0.0,
+    ):
+        """Directional rotated + stretched FBM wave train (100% world-space seamless)."""
+        mp = nt.nodes.new("ShaderNodeMapping")
+        mp.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(angle_deg))
+        mp.inputs["Scale"].default_value = (scale_x, scale_y, 1.0)
+        nt.links.new(vec_sock, mp.inputs["Vector"])
+
+        ns = nt.nodes.new("ShaderNodeTexNoise")
+        ns.inputs["Scale"].default_value = 1.0
+        ns.inputs["Detail"].default_value = detail
+        ns.inputs["Roughness"].default_value = roughness
+        ns.inputs["Distortion"].default_value = distortion
+        nt.links.new(mp.outputs["Vector"], ns.inputs["Vector"])
+        return ns.outputs["Fac"]
+
+    def _add_beer_lambert_rgb(
+        self,
+        nt,
+        depth_sock,
+        sigma_rgb: tuple[float, float, float],
+        max_transmission: float = 0.96,
+    ):
+        """
+        Compute exact per-channel RGB Beer-Lambert exponential transmission:
+          T_c = min(max_transmission, exp(-depth_m * sigma_c))
+        Returns (T_rgb_color_sock, inv_T_rgb_color_sock) for energy-conserving
+        Snell refraction + depth-attenuated water body scattering.
+        """
+        t_ch = []
+        inv_ch = []
+        for sigma in sigma_rgb:
+            neg_d = nt.nodes.new("ShaderNodeMath")
+            neg_d.operation = "MULTIPLY"
+            nt.links.new(depth_sock, neg_d.inputs[0])
+            neg_d.inputs[1].default_value = -float(sigma)
+
+            exp_n = nt.nodes.new("ShaderNodeMath")
+            exp_n.operation = "EXPONENT"
+            nt.links.new(neg_d.outputs["Value"], exp_n.inputs[0])
+
+            clamp_t = nt.nodes.new("ShaderNodeMath")
+            clamp_t.operation = "MINIMUM"
+            clamp_t.use_clamp = True
+            nt.links.new(exp_n.outputs["Value"], clamp_t.inputs[0])
+            clamp_t.inputs[1].default_value = float(max_transmission)
+            t_ch.append(clamp_t.outputs["Value"])
+
+            inv_t = nt.nodes.new("ShaderNodeMath")
+            inv_t.operation = "SUBTRACT"
+            inv_t.use_clamp = True
+            inv_t.inputs[0].default_value = 1.0
+            nt.links.new(clamp_t.outputs["Value"], inv_t.inputs[1])
+            inv_ch.append(inv_t.outputs["Value"])
+
+        comb_t = nt.nodes.new("ShaderNodeCombineColor")
+        nt.links.new(t_ch[0], comb_t.inputs["Red"])
+        nt.links.new(t_ch[1], comb_t.inputs["Green"])
+        nt.links.new(t_ch[2], comb_t.inputs["Blue"])
+
+        comb_inv = nt.nodes.new("ShaderNodeCombineColor")
+        nt.links.new(inv_ch[0], comb_inv.inputs["Red"])
+        nt.links.new(inv_ch[1], comb_inv.inputs["Green"])
+        nt.links.new(inv_ch[2], comb_inv.inputs["Blue"])
+        return comb_t.outputs["Color"], comb_inv.outputs["Color"]
+
+    def _add_shadow_caustics_bsdf(
+        self,
+        nt,
+        pos_sock,
+        depth_sock,
+        sigma_rgb: tuple[float, float, float],
+        caustic_strength: float = 0.85,
+        max_depth_m: float = 4.6,
+        scale_mul: float = 1.0,
+        exposure_sock=None,
+    ):
+        """
+        Build noise-free sun-aligned underwater caustics via Shadow-Ray Transparent BSDF.
+        Cycles projects this along the exact sun vector onto sunlit reefs, beaches, and
+        river pebbles, and automatically occludes it inside overhanging tree/cliff shadows!
+        """
+        warped = self._domain_warp_pos(
+            nt,
+            pos_sock,
+            warp_scale=0.32 * scale_mul,
+            warp_amp=0.65 / max(0.25, scale_mul),
+            detail=3.0,
+        )
+
+        # Primary organic Voronoi caustic web (~1.7m cells)
+        v1 = nt.nodes.new("ShaderNodeTexVoronoi")
+        v1.feature = "DISTANCE_TO_EDGE"
+        v1.inputs["Scale"].default_value = 0.58 * scale_mul
+        nt.links.new(warped, v1.inputs["Vector"])
+
+        r1 = nt.nodes.new("ShaderNodeMapRange")
+        r1.clamp = True
+        r1.inputs["From Min"].default_value = 0.0
+        r1.inputs["From Max"].default_value = 0.16
+        r1.inputs["To Min"].default_value = 1.0
+        r1.inputs["To Max"].default_value = 0.0
+        nt.links.new(v1.outputs["Distance"], r1.inputs["Value"])
+
+        p1 = nt.nodes.new("ShaderNodeMath")
+        p1.operation = "POWER"
+        nt.links.new(r1.outputs["Result"], p1.inputs[0])
+        p1.inputs[1].default_value = 2.6
+
+        # Secondary rotated fine caustic web (~0.75m cells)
+        mp2 = nt.nodes.new("ShaderNodeMapping")
+        mp2.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(37.0))
+        mp2.inputs["Scale"].default_value = (1.35 * scale_mul, 1.35 * scale_mul, 1.0)
+        nt.links.new(warped, mp2.inputs["Vector"])
+
+        v2 = nt.nodes.new("ShaderNodeTexVoronoi")
+        v2.feature = "DISTANCE_TO_EDGE"
+        v2.inputs["Scale"].default_value = 1.0
+        nt.links.new(mp2.outputs["Vector"], v2.inputs["Vector"])
+
+        r2 = nt.nodes.new("ShaderNodeMapRange")
+        r2.clamp = True
+        r2.inputs["From Min"].default_value = 0.0
+        r2.inputs["From Max"].default_value = 0.17
+        r2.inputs["To Min"].default_value = 1.0
+        r2.inputs["To Max"].default_value = 0.0
+        nt.links.new(v2.outputs["Distance"], r2.inputs["Value"])
+
+        p2 = nt.nodes.new("ShaderNodeMath")
+        p2.operation = "POWER"
+        nt.links.new(r2.outputs["Result"], p2.inputs[0])
+        p2.inputs[1].default_value = 2.8
+
+        web = nt.nodes.new("ShaderNodeMath")
+        web.operation = "MULTIPLY_ADD"
+        nt.links.new(p2.outputs["Value"], web.inputs[0])
+        web.inputs[1].default_value = 0.55
+        nt.links.new(p1.outputs["Value"], web.inputs[2])
+
+        # Depth window: zero at dry edge (0..0.06m), peak in 0.35..1.8m shallows, fades by max_depth_m
+        d_in = nt.nodes.new("ShaderNodeMapRange")
+        d_in.interpolation_type = "SMOOTHSTEP"
+        d_in.clamp = True
+        d_in.inputs["From Min"].default_value = 0.06
+        d_in.inputs["From Max"].default_value = 0.36
+        d_in.inputs["To Min"].default_value = 0.0
+        d_in.inputs["To Max"].default_value = 1.0
+        nt.links.new(depth_sock, d_in.inputs["Value"])
+
+        d_out = nt.nodes.new("ShaderNodeMapRange")
+        d_out.interpolation_type = "SMOOTHSTEP"
+        d_out.clamp = True
+        d_out.inputs["From Min"].default_value = max_depth_m * 0.30
+        d_out.inputs["From Max"].default_value = max_depth_m
+        d_out.inputs["To Min"].default_value = 1.0
+        d_out.inputs["To Max"].default_value = 0.0
+        nt.links.new(depth_sock, d_out.inputs["Value"])
+
+        d_gate = nt.nodes.new("ShaderNodeMath")
+        d_gate.operation = "MULTIPLY"
+        nt.links.new(d_in.outputs["Result"], d_gate.inputs[0])
+        nt.links.new(d_out.outputs["Result"], d_gate.inputs[1])
+        gate_sock = d_gate.outputs["Value"]
+
+        if exposure_sock is not None:
+            e_gate = nt.nodes.new("ShaderNodeMath")
+            e_gate.operation = "MULTIPLY"
+            nt.links.new(gate_sock, e_gate.inputs[0])
+            nt.links.new(exposure_sock, e_gate.inputs[1])
+            gate_sock = e_gate.outputs["Value"]
+
+        # Energy-conserving focusing: caustic ridges boost >1.0 while diverging troughs dip gently
+        web_centered = nt.nodes.new("ShaderNodeMath")
+        web_centered.operation = "MULTIPLY_ADD"
+        nt.links.new(web.outputs["Value"], web_centered.inputs[0])
+        web_centered.inputs[1].default_value = 1.48 * caustic_strength
+        web_centered.inputs[2].default_value = -0.26 * caustic_strength
+
+        caust_gain = nt.nodes.new("ShaderNodeMath")
+        caust_gain.operation = "MULTIPLY_ADD"
+        nt.links.new(web_centered.outputs["Value"], caust_gain.inputs[0])
+        nt.links.new(gate_sock, caust_gain.inputs[1])
+        caust_gain.inputs[2].default_value = 1.0
+
+        # Downward Beer-Lambert path attenuation (so shallow sun rays tint subtly aquamarine)
+        down_t, _ = self._add_beer_lambert_rgb(
+            nt,
+            depth_sock,
+            (sigma_rgb[0] * 0.36, sigma_rgb[1] * 0.28, sigma_rgb[2] * 0.24),
+            max_transmission=1.0,
+        )
+        # Multiply each channel by caust_gain (unclamped so sunlit caustic ridges truly sparkle!)
+        dsep = nt.nodes.new("ShaderNodeSeparateColor")
+        nt.links.new(down_t, dsep.inputs["Color"])
+        c_out = nt.nodes.new("ShaderNodeCombineColor")
+        for src_name, dst_name, tint_s in (
+            ("Red", "Red", 0.94),
+            ("Green", "Green", 1.04),
+            ("Blue", "Blue", 1.02),
+        ):
+            m1 = nt.nodes.new("ShaderNodeMath")
+            m1.operation = "MULTIPLY"
+            nt.links.new(dsep.outputs[src_name], m1.inputs[0])
+            nt.links.new(caust_gain.outputs["Value"], m1.inputs[1])
+            m2 = nt.nodes.new("ShaderNodeMath")
+            m2.operation = "MULTIPLY"
+            nt.links.new(m1.outputs["Value"], m2.inputs[0])
+            m2.inputs[1].default_value = tint_s
+            nt.links.new(m2.outputs["Value"], c_out.inputs[dst_name])
+
+        trans_sh = nt.nodes.new("ShaderNodeBsdfTransparent")
+        nt.links.new(c_out.outputs["Color"], trans_sh.inputs["Color"])
+        return trans_sh.outputs["BSDF"]
+
+    def _assemble_physical_water_surface(
+        self,
+        nt,
+        depth_sock,
+        sigma_rgb: tuple[float, float, float],
+        volume_col_sock,
+        wave_normal_sock,
+        smooth_normal_sock,
+        fresnel_ior: float,
+        glossy_roughness,
+        refract_roughness: float = 0.022,
+        foam_mask_sock=None,
+        foam_bsdf_sock=None,
+        shadow_bsdf_sock=None,
+        max_refract_trans: float = 0.96,
+        min_reflect: float = 0.0,
+        broad_sheen_weight: float = 0.0,
+        broad_sheen_roughness: float = 0.12,
+    ):
+        """
+        Combine true Snell Refraction BSDF (IOR 1.333) + per-channel RGB Beer-Lambert water
+        volume scattering + physical Fresnel Glossy BSDF reflections (with optional dual-lobe
+        sky/wave sheen) + optional foam/duckweed overlay + coplanar/stacked water immunity
+        + shadow-ray caustic projection.
+        """
+        t_rgb, inv_t_rgb = self._add_beer_lambert_rgb(
+            nt,
+            depth_sock,
+            sigma_rgb,
+            max_transmission=max_refract_trans,
+        )
+
+        # 1. Refracted underwater seabed / riverbed (true Snell's law wave distortion!)
+        refr = nt.nodes.new("ShaderNodeBsdfRefraction")
+        nt.links.new(t_rgb, refr.inputs["Color"])
+        refr.inputs["Roughness"].default_value = refract_roughness
+        refr.inputs["IOR"].default_value = 1.333
+        nt.links.new(wave_normal_sock, refr.inputs["Normal"])
+
+        # 2. Depth-scattered water body volume (per-channel complement 1 - T_rgb)
+        vol_weighted = self._mix_color(nt, "MULTIPLY", 1.0, volume_col_sock, inv_t_rgb)
+        vol_bsdf = nt.nodes.new("ShaderNodeBsdfDiffuse")
+        nt.links.new(vol_weighted, vol_bsdf.inputs["Color"])
+        vol_bsdf.inputs["Roughness"].default_value = 0.42
+        nt.links.new(smooth_normal_sock, vol_bsdf.inputs["Normal"])
+
+        # Energy-conserving per-channel sum: T_c * Refracted + (1 - T_c) * VolumeScatter
+        underwater_sum = nt.nodes.new("ShaderNodeAddShader")
+        nt.links.new(refr.outputs["BSDF"], underwater_sum.inputs[0])
+        nt.links.new(vol_bsdf.outputs["BSDF"], underwater_sum.inputs[1])
+
+        # 3. Crisp physical Fresnel glossy surface reflection (sky, trees, cliffs, sun glints!)
+        glossy_sharp = nt.nodes.new("ShaderNodeBsdfGlossy")
+        glossy_sharp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        if isinstance(glossy_roughness, (int, float)):
+            glossy_sharp.inputs["Roughness"].default_value = float(glossy_roughness)
+        else:
+            nt.links.new(glossy_roughness, glossy_sharp.inputs["Roughness"])
+        nt.links.new(wave_normal_sock, glossy_sharp.inputs["Normal"])
+        glossy_sock = glossy_sharp.outputs["BSDF"]
+
+        # Optional secondary broad wave-slope sheen lobe: catches wide sky/sun ribbons on
+        # tilted swells so wave form stays crisp through OIDN without firefly spikes!
+        if broad_sheen_weight > 1e-4:
+            glossy_broad = nt.nodes.new("ShaderNodeBsdfGlossy")
+            glossy_broad.inputs["Color"].default_value = (0.94, 0.98, 1.0, 1.0)
+            glossy_broad.inputs["Roughness"].default_value = float(broad_sheen_roughness)
+            nt.links.new(smooth_normal_sock, glossy_broad.inputs["Normal"])
+            mix_g = nt.nodes.new("ShaderNodeMixShader")
+            mix_g.inputs["Fac"].default_value = float(broad_sheen_weight)
+            nt.links.new(glossy_sock, mix_g.inputs[1])
+            nt.links.new(glossy_broad.outputs["BSDF"], mix_g.inputs[2])
+            glossy_sock = mix_g.outputs["Shader"]
+
+        fres = nt.nodes.new("ShaderNodeFresnel")
+        fres.inputs["IOR"].default_value = float(fresnel_ior)
+        nt.links.new(wave_normal_sock, fres.inputs["Normal"])
+        fres_sock = fres.outputs["Fac"]
+
+        if min_reflect > 1e-4:
+            fres_floor = nt.nodes.new("ShaderNodeMath")
+            fres_floor.operation = "MAXIMUM"
+            fres_floor.use_clamp = True
+            nt.links.new(fres_sock, fres_floor.inputs[0])
+            fres_floor.inputs[1].default_value = float(min_reflect)
+            fres_sock = fres_floor.outputs["Value"]
+
+        water_mix = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(fres_sock, water_mix.inputs["Fac"])
+        nt.links.new(underwater_sum.outputs["Shader"], water_mix.inputs[1])
+        nt.links.new(glossy_sock, water_mix.inputs[2])
+        surf_sock = water_mix.outputs["Shader"]
+
+        # 4. Optional foam / surf / duckweed overlay
+        if foam_mask_sock is not None and foam_bsdf_sock is not None:
+            foam_mix = nt.nodes.new("ShaderNodeMixShader")
+            nt.links.new(foam_mask_sock, foam_mix.inputs["Fac"])
+            nt.links.new(surf_sock, foam_mix.inputs[1])
+            nt.links.new(foam_bsdf_sock, foam_mix.inputs[2])
+            surf_sock = foam_mix.outputs["Shader"]
+
+        # 5. Backfacing AND secondary refracted water hits pass cleanly transparent!
+        #    Transmission Depth > 0 guarantees:
+        #      (a) Coplanar 2..12cm overlapping UE5 WaterQuadTree tiles (lakes/swamps) NEVER
+        #          trigger double refraction or dark diagonal grid seams!
+        #      (b) Rays refracted through Swamp (202.10m) or River mouths (202.08m) pass straight
+        #          through the underlying Gateway_Endless_Ocean (202.04m) to the real riverbed!
+        geom = nt.nodes.new("ShaderNodeNewGeometry")
+        lp = nt.nodes.new("ShaderNodeLightPath")
+
+        td_gt = nt.nodes.new("ShaderNodeMath")
+        td_gt.operation = "GREATER_THAN"
+        nt.links.new(lp.outputs["Transmission Depth"], td_gt.inputs[0])
+        td_gt.inputs[1].default_value = 0.5
+
+        skip_cam = nt.nodes.new("ShaderNodeMath")
+        skip_cam.operation = "MAXIMUM"
+        skip_cam.use_clamp = True
+        nt.links.new(geom.outputs["Backfacing"], skip_cam.inputs[0])
+        nt.links.new(td_gt.outputs["Value"], skip_cam.inputs[1])
+
+        trans_pass = nt.nodes.new("ShaderNodeBsdfTransparent")
+        trans_pass.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        mix_pass = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(skip_cam.outputs["Value"], mix_pass.inputs["Fac"])
+        nt.links.new(surf_sock, mix_pass.inputs[1])
+        nt.links.new(trans_pass.outputs["BSDF"], mix_pass.inputs[2])
+        surf_sock = mix_pass.outputs["Shader"]
+
+        # 6. Shadow-ray projection for sunlit underwater caustics (automatically blocked by trees/cliffs!)
+        #    Two guards prevent coplanar overlapping UE5 WaterQuadTree tiles (2..12.5cm overlaps at
+        #    identical Z in lakes/swamps) from ever casting a dark self-shadow hairline onto vol_bsdf:
+        #      (a) Ray Length < 0.035m: shadow ray originated on a coplanar neighbor water quad's
+        #          vol_bsdf (t ~ 0.000001m), NOT from the seabed -> pass pure Transparent(1,1,1)!
+        #      (b) Transparent Depth > 0.5: seabed shadow ray already passed through a lower water
+        #          sheet on its upward path to the sun -> skip duplicate attenuation!
+        if shadow_bsdf_sock is not None:
+            sh_dup = nt.nodes.new("ShaderNodeMath")
+            sh_dup.operation = "GREATER_THAN"
+            nt.links.new(lp.outputs["Transparent Depth"], sh_dup.inputs[0])
+            sh_dup.inputs[1].default_value = 0.5
+
+            sh_coplanar = nt.nodes.new("ShaderNodeMath")
+            sh_coplanar.operation = "LESS_THAN"
+            nt.links.new(lp.outputs["Ray Length"], sh_coplanar.inputs[0])
+            sh_coplanar.inputs[1].default_value = 0.035
+
+            sh_skip = nt.nodes.new("ShaderNodeMath")
+            sh_skip.operation = "MAXIMUM"
+            sh_skip.use_clamp = True
+            nt.links.new(sh_dup.outputs["Value"], sh_skip.inputs[0])
+            nt.links.new(sh_coplanar.outputs["Value"], sh_skip.inputs[1])
+
+            sh_dedup = nt.nodes.new("ShaderNodeMixShader")
+            nt.links.new(sh_skip.outputs["Value"], sh_dedup.inputs["Fac"])
+            nt.links.new(shadow_bsdf_sock, sh_dedup.inputs[1])
+            nt.links.new(trans_pass.outputs["BSDF"], sh_dedup.inputs[2])
+
+            mix_sh = nt.nodes.new("ShaderNodeMixShader")
+            nt.links.new(lp.outputs["Is Shadow Ray"], mix_sh.inputs["Fac"])
+            nt.links.new(surf_sock, mix_sh.inputs[1])
+            nt.links.new(sh_dedup.outputs["Shader"], mix_sh.inputs[2])
+            surf_sock = mix_sh.outputs["Shader"]
+
+        return surf_sock
+
+    # -------------------------------------------------------------------------
     # Inland Water, Rivers, Lakes, Swamps, Waterfalls, Beach Foam, Mud
     # -------------------------------------------------------------------------
 
@@ -1147,18 +1571,18 @@ class MaterialLibrary:
         pos = geom.outputs["Position"]
         tc = nt.nodes.new("ShaderNodeTexCoord")
 
-        if water_kind == 5:  # Mud wallows
+        if water_kind == 5:  # Mud wallows (glossy wet organic mud)
             bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-            bsdf.inputs["Base Color"].default_value = (0.075, 0.058, 0.040, 1.0)
-            bsdf.inputs["Roughness"].default_value = 0.16
-            bsdf.inputs["Coat Weight"].default_value = 0.70
-            bsdf.inputs["Coat Roughness"].default_value = 0.08
+            bsdf.inputs["Base Color"].default_value = (0.072, 0.054, 0.036, 1.0)
+            bsdf.inputs["Roughness"].default_value = 0.14
+            bsdf.inputs["Coat Weight"].default_value = 0.80
+            bsdf.inputs["Coat Roughness"].default_value = 0.06
             n_m = nt.nodes.new("ShaderNodeTexNoise")
-            n_m.inputs["Scale"].default_value = 1.2
-            n_m.inputs["Detail"].default_value = 5.0
+            n_m.inputs["Scale"].default_value = 1.25
+            n_m.inputs["Detail"].default_value = 6.0
             nt.links.new(pos, n_m.inputs["Vector"])
             bmp = nt.nodes.new("ShaderNodeBump")
-            bmp.inputs["Strength"].default_value = 0.22
+            bmp.inputs["Strength"].default_value = 0.24
             bmp.inputs["Distance"].default_value = 0.12
             nt.links.new(n_m.outputs["Fac"], bmp.inputs["Height"])
             nt.links.new(bmp.outputs["Normal"], bsdf.inputs["Normal"])
@@ -1169,11 +1593,25 @@ class MaterialLibrary:
             bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
             wf_img = self.get_tex(int(m.get("BaseColorTex", INVALID_ID)), "sRGB") if water_kind == 7 else None
 
+            # Flow-stretched directional foam turbulence + fine aerated spray cells
+            wpos_wf = self._domain_warp_pos(nt, pos, warp_scale=0.22, warp_amp=1.2, detail=3.0)
             ns = nt.nodes.new("ShaderNodeTexNoise")
-            ns.inputs["Scale"].default_value = 1.6 if water_kind == 7 else 0.35
-            ns.inputs["Detail"].default_value = 8.0
-            ns.inputs["Roughness"].default_value = 0.65
-            nt.links.new(pos, ns.inputs["Vector"])
+            ns.inputs["Scale"].default_value = 1.45 if water_kind == 7 else 0.42
+            ns.inputs["Detail"].default_value = 9.0
+            ns.inputs["Roughness"].default_value = 0.68
+            nt.links.new(wpos_wf, ns.inputs["Vector"])
+
+            vor_wf = nt.nodes.new("ShaderNodeTexVoronoi")
+            vor_wf.feature = "DISTANCE_TO_EDGE"
+            vor_wf.inputs["Scale"].default_value = 2.6 if water_kind == 7 else 1.4
+            nt.links.new(wpos_wf, vor_wf.inputs["Vector"])
+            vor_lace = nt.nodes.new("ShaderNodeMapRange")
+            vor_lace.clamp = True
+            vor_lace.inputs["From Min"].default_value = 0.0
+            vor_lace.inputs["From Max"].default_value = 0.26
+            vor_lace.inputs["To Min"].default_value = 1.0
+            vor_lace.inputs["To Max"].default_value = 0.25
+            nt.links.new(vor_wf.outputs["Distance"], vor_lace.inputs["Value"])
 
             if wf_img is not None:
                 uv_s = float(m.get("UvScale", 1.0)) or 1.0
@@ -1185,38 +1623,51 @@ class MaterialLibrary:
                 nt.links.new(wmp.outputs["Vector"], wtn.inputs["Vector"])
                 bw = nt.nodes.new("ShaderNodeRGBToBW")
                 nt.links.new(wtn.outputs["Color"], bw.inputs["Color"])
-                # Lift frothy waterfall spray streaks (matches rt_water.wgsl pow(foam, 0.45))
                 pw = nt.nodes.new("ShaderNodeMath")
                 pw.operation = "POWER"
                 nt.links.new(bw.outputs["Val"], pw.inputs[0])
-                pw.inputs[1].default_value = 0.48
-                foam_src = pw.outputs["Value"]
+                pw.inputs[1].default_value = 0.45
+                # Blend cellular aerated spray into textured cascade streaks
+                foam_src_n = nt.nodes.new("ShaderNodeMath")
+                foam_src_n.operation = "MULTIPLY_ADD"
+                nt.links.new(vor_lace.outputs["Result"], foam_src_n.inputs[0])
+                foam_src_n.inputs[1].default_value = 0.18
+                nt.links.new(pw.outputs["Value"], foam_src_n.inputs[2])
+                foam_src = foam_src_n.outputs["Value"]
             else:
-                foam_src = ns.outputs["Fac"]
+                foam_src_n = nt.nodes.new("ShaderNodeMath")
+                foam_src_n.operation = "MULTIPLY"
+                nt.links.new(ns.outputs["Fac"], foam_src_n.inputs[0])
+                nt.links.new(vor_lace.outputs["Result"], foam_src_n.inputs[1])
+                foam_src = foam_src_n.outputs["Value"]
 
+            # Aerated turquoise core transitioning to crisp sunlit frothy whitewater
             col_ramp = nt.nodes.new("ShaderNodeValToRGB")
             cr = col_ramp.color_ramp
-            cr.elements[0].position = 0.20
-            cr.elements[0].color = (0.10, 0.34, 0.36, 1.0) if water_kind == 7 else (0.70, 0.82, 0.86, 1.0)
-            cr.elements[1].position = 0.56
-            cr.elements[1].color = (0.88, 0.93, 0.96, 1.0)
+            cr.elements[0].position = 0.18
+            cr.elements[0].color = (0.045, 0.25, 0.27, 1.0) if water_kind == 7 else (0.72, 0.86, 0.90, 1.0)
+            e_mid = cr.elements.new(0.42)
+            e_mid.color = (0.42, 0.70, 0.74, 1.0) if water_kind == 7 else (0.82, 0.90, 0.94, 1.0)
+            cr.elements[2].position = 0.68
+            cr.elements[2].color = (0.90, 0.95, 0.98, 1.0)
             nt.links.new(foam_src, col_ramp.inputs["Fac"])
             nt.links.new(col_ramp.outputs["Color"], bsdf.inputs["Base Color"])
-            bsdf.inputs["Roughness"].default_value = 0.28 if water_kind == 7 else 0.38
+            bsdf.inputs["Roughness"].default_value = 0.34 if water_kind == 7 else 0.44
             bsdf.inputs["IOR"].default_value = 1.333
 
             wbump = nt.nodes.new("ShaderNodeBump")
-            wbump.inputs["Strength"].default_value = 0.32
-            wbump.inputs["Distance"].default_value = 0.24
+            wbump.inputs["Strength"].default_value = 0.38
+            wbump.inputs["Distance"].default_value = 0.26
             nt.links.new(ns.outputs["Fac"], wbump.inputs["Height"])
             nt.links.new(wbump.outputs["Normal"], bsdf.inputs["Normal"])
 
             mr = nt.nodes.new("ShaderNodeMapRange")
             mr.interpolation_type = "SMOOTHSTEP"
-            mr.inputs["From Min"].default_value = 0.14 if water_kind == 7 else 0.44
-            mr.inputs["From Max"].default_value = 0.54 if water_kind == 7 else 0.78
+            mr.clamp = True
+            mr.inputs["From Min"].default_value = 0.16 if water_kind == 7 else 0.32
+            mr.inputs["From Max"].default_value = 0.56 if water_kind == 7 else 0.72
             mr.inputs["To Min"].default_value = 0.0
-            mr.inputs["To Max"].default_value = 0.94 if water_kind == 7 else 0.44
+            mr.inputs["To Max"].default_value = 0.95 if water_kind == 7 else 0.52
             nt.links.new(foam_src, mr.inputs["Value"])
 
             trans = nt.nodes.new("ShaderNodeBsdfTransparent")
@@ -1225,10 +1676,9 @@ class MaterialLibrary:
             nt.links.new(trans.outputs["BSDF"], mix_s.inputs[1])
             nt.links.new(bsdf.outputs["BSDF"], mix_s.inputs[2])
 
-            # Shadow rays pass cleanly through waterfall mist & beach foam
             lp = nt.nodes.new("ShaderNodeLightPath")
             trans_sh = nt.nodes.new("ShaderNodeBsdfTransparent")
-            trans_sh.inputs["Color"].default_value = (0.85, 0.90, 0.92, 1.0)
+            trans_sh.inputs["Color"].default_value = (0.88, 0.93, 0.95, 1.0)
             mix_sh = nt.nodes.new("ShaderNodeMixShader")
             nt.links.new(lp.outputs["Is Shadow Ray"], mix_sh.inputs["Fac"])
             nt.links.new(mix_s.outputs["Shader"], mix_sh.inputs[1])
@@ -1236,122 +1686,358 @@ class MaterialLibrary:
             nt.links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
             return
 
-        # Rivers (4), Lakes (2), Swamps (3): calibrated rich jewel emerald/teal/bayou water optics!
+        # =====================================================================
+        # Inland Rivers (4), Alpine Lakes (2), and Bayou Swamps (3)
+        # =====================================================================
         depth_m = self._seabed_depth_socket(nt, pos)
 
-        if water_kind == 3:  # Swamp & Marsh (rich dark bayou jade-teak matching overview.png)
-            shallow_col = (0.011, 0.036, 0.028, 1.0)
-            deep_col = (0.0045, 0.020, 0.024, 1.0)
-            rough = 0.095
-            spec_lvl = 0.26
-            clarity_depth = 1.3
-            max_trans = 0.42
-            bump_s = 0.18
-            cam_tint = (0.48, 0.64, 0.54, 1.0)
-            shadow_tint = (0.58, 0.78, 0.68, 1.0)
-        elif water_kind == 4:  # Jungle Rivers (jewel emerald-teal matching ref_z7_volcano_58_27.png)
-            shallow_col = (0.014, 0.115, 0.105, 1.0)
-            deep_col = (0.0032, 0.040, 0.054, 1.0)
-            rough = 0.070
-            spec_lvl = 0.28
-            clarity_depth = 2.6
-            max_trans = 0.85
-            bump_s = 0.32
-            cam_tint = (0.60, 0.90, 0.86, 1.0)
-            shadow_tint = (0.62, 0.94, 0.90, 1.0)
-        else:  # Inland Tropical Lakes (2)
-            shallow_col = (0.012, 0.090, 0.096, 1.0)
-            deep_col = (0.0032, 0.034, 0.056, 1.0)
-            rough = 0.060
-            spec_lvl = 0.32
-            clarity_depth = 3.0
-            max_trans = 0.78
-            bump_s = 0.24
-            cam_tint = (0.58, 0.88, 0.88, 1.0)
-            shadow_tint = (0.60, 0.90, 0.92, 1.0)
+        if water_kind == 3:  # Swamp & Marsh (mirror-dark glossy tannin + matte duckweed pads)
+            sigma_rgb = (1.85, 1.25, 1.55)
+            d_fac = nt.nodes.new("ShaderNodeMapRange")
+            d_fac.interpolation_type = "SMOOTHSTEP"
+            d_fac.clamp = True
+            d_fac.inputs["From Min"].default_value = 0.06
+            d_fac.inputs["From Max"].default_value = 1.6
+            nt.links.new(depth_m, d_fac.inputs["Value"])
+            vol_col = self._mix_color(
+                nt,
+                "MIX",
+                d_fac.outputs["Result"],
+                (0.0085, 0.023, 0.015, 1.0),
+                (0.0022, 0.0085, 0.0085, 1.0),
+            )
 
-        # Depth blend: shallow turquoise/emerald -> deeper jewel teal
+            # Ultra-calm surface-tension ripples (physical meters into Bump Distance=1.0)
+            wpos_s = self._domain_warp_pos(nt, pos, warp_scale=0.055, warp_amp=2.4, detail=2.2)
+            r_slow = self._aniso_wave_octave(nt, wpos_s, 18.0, 0.14, 0.24, detail=4.0, roughness=0.50)
+            r_cap = nt.nodes.new("ShaderNodeTexNoise")
+            r_cap.inputs["Scale"].default_value = 1.85
+            r_cap.inputs["Detail"].default_value = 5.0
+            nt.links.new(pos, r_cap.inputs["Vector"])
+
+            rs_m = nt.nodes.new("ShaderNodeMath")
+            rs_m.operation = "MULTIPLY"
+            nt.links.new(r_slow, rs_m.inputs[0])
+            rs_m.inputs[1].default_value = 0.42
+
+            h_sw = nt.nodes.new("ShaderNodeMath")
+            h_sw.operation = "MULTIPLY_ADD"
+            nt.links.new(r_cap.outputs["Fac"], h_sw.inputs[0])
+            h_sw.inputs[1].default_value = 0.025
+            nt.links.new(rs_m.outputs["Value"], h_sw.inputs[2])
+
+            wave_bump = nt.nodes.new("ShaderNodeBump")
+            wave_bump.inputs["Strength"].default_value = 0.52
+            wave_bump.inputs["Distance"].default_value = 1.0
+            nt.links.new(h_sw.outputs["Value"], wave_bump.inputs["Height"])
+
+            smooth_bump = nt.nodes.new("ShaderNodeBump")
+            smooth_bump.inputs["Strength"].default_value = 0.35
+            smooth_bump.inputs["Distance"].default_value = 1.0
+            nt.links.new(rs_m.outputs["Value"], smooth_bump.inputs["Height"])
+
+            # Sharp contrast: matte organic floating duckweed & algae mats clustered naturally on bayou
+            dw_w = self._domain_warp_pos(nt, pos, warp_scale=0.065, warp_amp=2.8, detail=3.0)
+            dw_cluster = nt.nodes.new("ShaderNodeTexNoise")
+            dw_cluster.inputs["Scale"].default_value = 0.026
+            dw_cluster.inputs["Detail"].default_value = 4.0
+            dw_cluster.inputs["Roughness"].default_value = 0.58
+            nt.links.new(pos, dw_cluster.inputs["Vector"])
+
+            dw_macro = nt.nodes.new("ShaderNodeTexNoise")
+            dw_macro.inputs["Scale"].default_value = 0.125
+            dw_macro.inputs["Detail"].default_value = 7.0
+            dw_macro.inputs["Roughness"].default_value = 0.66
+            nt.links.new(dw_w, dw_macro.inputs["Vector"])
+
+            dw_micro = nt.nodes.new("ShaderNodeTexNoise")
+            dw_micro.inputs["Scale"].default_value = 3.0
+            dw_micro.inputs["Detail"].default_value = 6.0
+            nt.links.new(pos, dw_micro.inputs["Vector"])
+
+            dw_comb = nt.nodes.new("ShaderNodeMath")
+            dw_comb.operation = "MULTIPLY_ADD"
+            nt.links.new(dw_cluster.outputs["Fac"], dw_comb.inputs[0])
+            dw_comb.inputs[1].default_value = 0.34
+            nt.links.new(dw_macro.outputs["Fac"], dw_comb.inputs[2])
+
+            dw_mask = nt.nodes.new("ShaderNodeMapRange")
+            dw_mask.interpolation_type = "SMOOTHSTEP"
+            dw_mask.clamp = True
+            dw_mask.inputs["From Min"].default_value = 0.72
+            dw_mask.inputs["From Max"].default_value = 0.82
+            dw_mask.inputs["To Min"].default_value = 0.0
+            dw_mask.inputs["To Max"].default_value = 0.90
+            nt.links.new(dw_comb.outputs["Value"], dw_mask.inputs["Value"])
+
+            dw_col = self._mix_color(
+                nt,
+                "MIX",
+                dw_micro.outputs["Fac"],
+                (0.022, 0.044, 0.011, 1.0),
+                (0.052, 0.084, 0.019, 1.0),
+            )
+            dw_bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+            nt.links.new(dw_col, dw_bsdf.inputs["Base Color"])
+            dw_bsdf.inputs["Roughness"].default_value = 0.88
+            dw_bsdf.inputs["Specular IOR Level"].default_value = 0.08
+            dw_bmp = nt.nodes.new("ShaderNodeBump")
+            dw_bmp.inputs["Strength"].default_value = 0.28
+            dw_bmp.inputs["Distance"].default_value = 0.05
+            nt.links.new(dw_micro.outputs["Fac"], dw_bmp.inputs["Height"])
+            nt.links.new(dw_bmp.outputs["Normal"], dw_bsdf.inputs["Normal"])
+
+            sh_bsdf = self._add_shadow_caustics_bsdf(
+                nt, pos, depth_m, sigma_rgb, caustic_strength=0.14, max_depth_m=1.2, scale_mul=1.2
+            )
+            surf = self._assemble_physical_water_surface(
+                nt=nt,
+                depth_sock=depth_m,
+                sigma_rgb=sigma_rgb,
+                volume_col_sock=vol_col,
+                wave_normal_sock=wave_bump.outputs["Normal"],
+                smooth_normal_sock=smooth_bump.outputs["Normal"],
+                fresnel_ior=1.48,
+                glossy_roughness=0.016,
+                refract_roughness=0.032,
+                foam_mask_sock=dw_mask.outputs["Result"],
+                foam_bsdf_sock=dw_bsdf.outputs["BSDF"],
+                shadow_bsdf_sock=sh_bsdf,
+                max_refract_trans=0.66,
+                min_reflect=0.055,
+            )
+            nt.links.new(surf, out.inputs["Surface"])
+            return
+
+        if water_kind == 4:  # Jungle Rivers (flow-stretched ripples, Snell refraction, caustics, boulder froth)
+            sigma_rgb = (0.82, 0.26, 0.22)
+            d_fac = nt.nodes.new("ShaderNodeMapRange")
+            d_fac.interpolation_type = "SMOOTHSTEP"
+            d_fac.clamp = True
+            d_fac.inputs["From Min"].default_value = 0.15
+            d_fac.inputs["From Max"].default_value = 4.2
+            nt.links.new(depth_m, d_fac.inputs["Value"])
+            vol_col = self._mix_color(
+                nt,
+                "MIX",
+                d_fac.outputs["Result"],
+                (0.012, 0.112, 0.102, 1.0),
+                (0.0028, 0.038, 0.052, 1.0),
+            )
+
+            # Physical-amplitude directional flow-stretched river currents + turbulent riffles
+            wpos_r = self._domain_warp_pos(nt, pos, warp_scale=0.042, warp_amp=4.0, detail=3.0)
+            w_flow = self._aniso_wave_octave(nt, wpos_r, 32.0, 0.14, 0.42, detail=5.0, roughness=0.56, distortion=0.35)
+            w_cross = self._aniso_wave_octave(nt, wpos_r, -54.0, 0.44, 0.88, detail=5.0, roughness=0.58)
+            w_cap = nt.nodes.new("ShaderNodeTexNoise")
+            w_cap.inputs["Scale"].default_value = 1.9
+            w_cap.inputs["Detail"].default_value = 6.0
+            w_cap.inputs["Roughness"].default_value = 0.62
+            nt.links.new(pos, w_cap.inputs["Vector"])
+
+            wf_m = nt.nodes.new("ShaderNodeMath")
+            wf_m.operation = "MULTIPLY"
+            nt.links.new(w_flow, wf_m.inputs[0])
+            wf_m.inputs[1].default_value = 1.65
+
+            h1 = nt.nodes.new("ShaderNodeMath")
+            h1.operation = "MULTIPLY_ADD"
+            nt.links.new(w_cross, h1.inputs[0])
+            h1.inputs[1].default_value = 0.38
+            nt.links.new(wf_m.outputs["Value"], h1.inputs[2])
+
+            h2 = nt.nodes.new("ShaderNodeMath")
+            h2.operation = "MULTIPLY_ADD"
+            nt.links.new(w_cap.outputs["Fac"], h2.inputs[0])
+            h2.inputs[1].default_value = 0.06
+            nt.links.new(h1.outputs["Value"], h2.inputs[2])
+
+            wave_bump = nt.nodes.new("ShaderNodeBump")
+            wave_bump.inputs["Strength"].default_value = 0.86
+            wave_bump.inputs["Distance"].default_value = 1.0
+            nt.links.new(h2.outputs["Value"], wave_bump.inputs["Height"])
+
+            smooth_bump = nt.nodes.new("ShaderNodeBump")
+            smooth_bump.inputs["Strength"].default_value = 0.72
+            smooth_bump.inputs["Distance"].default_value = 1.0
+            nt.links.new(wf_m.outputs["Value"], smooth_bump.inputs["Height"])
+
+            # Organic patchy bank & boulder froth (broken lacy pockets, never a continuous chalk rim!)
+            bank_mask = nt.nodes.new("ShaderNodeMapRange")
+            bank_mask.interpolation_type = "SMOOTHSTEP"
+            bank_mask.clamp = True
+            bank_mask.inputs["From Min"].default_value = 0.36
+            bank_mask.inputs["From Max"].default_value = 0.03
+            nt.links.new(depth_m, bank_mask.inputs["Value"])
+
+            rf_patch = nt.nodes.new("ShaderNodeTexNoise")
+            rf_patch.inputs["Scale"].default_value = 0.18
+            rf_patch.inputs["Detail"].default_value = 5.0
+            rf_patch.inputs["Roughness"].default_value = 0.62
+            nt.links.new(wpos_r, rf_patch.inputs["Vector"])
+
+            rf_fine = nt.nodes.new("ShaderNodeTexNoise")
+            rf_fine.inputs["Scale"].default_value = 2.6
+            rf_fine.inputs["Detail"].default_value = 6.0
+            rf_fine.inputs["Roughness"].default_value = 0.68
+            nt.links.new(wpos_r, rf_fine.inputs["Vector"])
+
+            rf_p1 = nt.nodes.new("ShaderNodeMath")
+            rf_p1.operation = "MULTIPLY"
+            nt.links.new(bank_mask.outputs["Result"], rf_p1.inputs[0])
+            nt.links.new(rf_patch.outputs["Fac"], rf_p1.inputs[1])
+
+            rf_comb = nt.nodes.new("ShaderNodeMath")
+            rf_comb.operation = "MULTIPLY"
+            nt.links.new(rf_p1.outputs["Value"], rf_comb.inputs[0])
+            nt.links.new(rf_fine.outputs["Fac"], rf_comb.inputs[1])
+
+            rf_final = nt.nodes.new("ShaderNodeMapRange")
+            rf_final.interpolation_type = "SMOOTHSTEP"
+            rf_final.clamp = True
+            rf_final.inputs["From Min"].default_value = 0.16
+            rf_final.inputs["From Max"].default_value = 0.42
+            rf_final.inputs["To Min"].default_value = 0.0
+            rf_final.inputs["To Max"].default_value = 0.56
+            nt.links.new(rf_comb.outputs["Value"], rf_final.inputs["Value"])
+
+            foam_bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+            foam_bsdf.inputs["Base Color"].default_value = (0.85, 0.92, 0.95, 1.0)
+            foam_bsdf.inputs["Roughness"].default_value = 0.48
+            foam_bsdf.inputs["Specular IOR Level"].default_value = 0.20
+            nt.links.new(smooth_bump.outputs["Normal"], foam_bsdf.inputs["Normal"])
+
+            sh_bsdf = self._add_shadow_caustics_bsdf(
+                nt, pos, depth_m, sigma_rgb, caustic_strength=0.96, max_depth_m=4.2, scale_mul=1.15
+            )
+            surf = self._assemble_physical_water_surface(
+                nt=nt,
+                depth_sock=depth_m,
+                sigma_rgb=sigma_rgb,
+                volume_col_sock=vol_col,
+                wave_normal_sock=wave_bump.outputs["Normal"],
+                smooth_normal_sock=smooth_bump.outputs["Normal"],
+                fresnel_ior=1.38,
+                glossy_roughness=0.026,
+                refract_roughness=0.022,
+                foam_mask_sock=rf_final.outputs["Result"],
+                foam_bsdf_sock=foam_bsdf.outputs["BSDF"],
+                shadow_bsdf_sock=sh_bsdf,
+                max_refract_trans=0.95,
+                min_reflect=0.032,
+                broad_sheen_weight=0.25,
+                broad_sheen_roughness=0.11,
+            )
+            nt.links.new(surf, out.inputs["Surface"])
+            return
+
+        # Inland Tropical Lakes (2): glassy wind-sheltered mirror pockets + breezy ripple zones!
+        sigma_rgb = (0.76, 0.24, 0.18)
         d_fac = nt.nodes.new("ShaderNodeMapRange")
         d_fac.interpolation_type = "SMOOTHSTEP"
-        d_fac.inputs["From Min"].default_value = 0.12
-        d_fac.inputs["From Max"].default_value = clarity_depth * 1.4
-        d_fac.inputs["To Min"].default_value = 0.0
-        d_fac.inputs["To Max"].default_value = 1.0
+        d_fac.clamp = True
+        d_fac.inputs["From Min"].default_value = 0.15
+        d_fac.inputs["From Max"].default_value = 5.5
         nt.links.new(depth_m, d_fac.inputs["Value"])
+        vol_col = self._mix_color(
+            nt,
+            "MIX",
+            d_fac.outputs["Result"],
+            (0.011, 0.088, 0.094, 1.0),
+            (0.0028, 0.032, 0.054, 1.0),
+        )
 
-        w_col = self._mix_color(nt, "MIX", d_fac.outputs["Result"], shallow_col, deep_col)
+        # Wind-patch mask: calm glassy mirror pockets (0.04) alternating with breezy ruffled zones (1.0)!
+        wind_n = nt.nodes.new("ShaderNodeTexNoise")
+        wind_n.inputs["Scale"].default_value = 0.015
+        wind_n.inputs["Detail"].default_value = 4.0
+        wind_n.inputs["Roughness"].default_value = 0.56
+        nt.links.new(pos, wind_n.inputs["Vector"])
 
-        # Organic duckweed patches on swamp water
-        if water_kind == 3:
-            dw_n = nt.nodes.new("ShaderNodeTexNoise")
-            dw_n.inputs["Scale"].default_value = 0.16
-            dw_n.inputs["Detail"].default_value = 6.0
-            nt.links.new(pos, dw_n.inputs["Vector"])
-            dw_mr = nt.nodes.new("ShaderNodeMapRange")
-            dw_mr.interpolation_type = "SMOOTHSTEP"
-            dw_mr.inputs["From Min"].default_value = 0.56
-            dw_mr.inputs["From Max"].default_value = 0.74
-            dw_mr.inputs["To Min"].default_value = 0.0
-            dw_mr.inputs["To Max"].default_value = 0.55
-            nt.links.new(dw_n.outputs["Fac"], dw_mr.inputs["Value"])
-            w_col = self._mix_color(nt, "MIX", dw_mr.outputs["Result"], w_col, (0.042, 0.068, 0.022, 1.0))
+        wind_patch = nt.nodes.new("ShaderNodeMapRange")
+        wind_patch.interpolation_type = "SMOOTHSTEP"
+        wind_patch.clamp = True
+        wind_patch.inputs["From Min"].default_value = 0.38
+        wind_patch.inputs["From Max"].default_value = 0.64
+        wind_patch.inputs["To Min"].default_value = 0.04
+        wind_patch.inputs["To Max"].default_value = 1.0
+        nt.links.new(wind_n.outputs["Fac"], wind_patch.inputs["Value"])
 
-        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-        nt.links.new(w_col, bsdf.inputs["Base Color"])
-        bsdf.inputs["Roughness"].default_value = rough
-        bsdf.inputs["IOR"].default_value = 1.333
-        bsdf.inputs["Specular IOR Level"].default_value = spec_lvl
+        # Physical-amplitude lake swells & breezy wind ripples (meters into Bump Distance=1.0)
+        wpos_l = self._domain_warp_pos(nt, pos, warp_scale=0.024, warp_amp=5.2, detail=2.5)
+        wl1 = self._aniso_wave_octave(nt, wpos_l, 22.0, 0.085, 0.21, detail=5.0, roughness=0.54)
+        wl2 = self._aniso_wave_octave(nt, wpos_l, -46.0, 0.34, 0.68, detail=5.0, roughness=0.58)
+        wl_cap = nt.nodes.new("ShaderNodeTexNoise")
+        wl_cap.inputs["Scale"].default_value = 1.65
+        wl_cap.inputs["Detail"].default_value = 5.0
+        nt.links.new(pos, wl_cap.inputs["Vector"])
 
-        # Multi-scale world-space ripples
-        n1 = nt.nodes.new("ShaderNodeTexNoise")
-        n1.inputs["Scale"].default_value = 0.24
-        n1.inputs["Detail"].default_value = 6.0
-        n1.inputs["Roughness"].default_value = 0.56
-        nt.links.new(pos, n1.inputs["Vector"])
+        wl1_m = nt.nodes.new("ShaderNodeMath")
+        wl1_m.operation = "MULTIPLY"
+        nt.links.new(wl1, wl1_m.inputs[0])
+        wl1_m.inputs[1].default_value = 1.85
 
-        n2 = nt.nodes.new("ShaderNodeTexNoise")
-        n2.inputs["Scale"].default_value = 1.35
-        n2.inputs["Detail"].default_value = 5.0
-        nt.links.new(pos, n2.inputs["Vector"])
+        hl1 = nt.nodes.new("ShaderNodeMath")
+        hl1.operation = "MULTIPLY_ADD"
+        nt.links.new(wl2, hl1.inputs[0])
+        hl1.inputs[1].default_value = 0.46
+        nt.links.new(wl1_m.outputs["Value"], hl1.inputs[2])
 
-        add_n = nt.nodes.new("ShaderNodeMath")
-        add_n.operation = "MULTIPLY_ADD"
-        nt.links.new(n2.outputs["Fac"], add_n.inputs[0])
-        add_n.inputs[1].default_value = 0.42
-        nt.links.new(n1.outputs["Fac"], add_n.inputs[2])
+        hl2 = nt.nodes.new("ShaderNodeMath")
+        hl2.operation = "MULTIPLY_ADD"
+        nt.links.new(wl_cap.outputs["Fac"], hl2.inputs[0])
+        hl2.inputs[1].default_value = 0.07
+        nt.links.new(hl1.outputs["Value"], hl2.inputs[2])
 
-        bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = bump_s
-        bump.inputs["Distance"].default_value = 0.22
-        nt.links.new(add_n.outputs["Value"], bump.inputs["Height"])
-        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        # Modulate wave bump strength & glossy roughness sharply by wind-patch mask
+        bump_str = nt.nodes.new("ShaderNodeMath")
+        bump_str.operation = "MULTIPLY"
+        nt.links.new(wind_patch.outputs["Result"], bump_str.inputs[0])
+        bump_str.inputs[1].default_value = 0.88
 
-        # Depth-controlled Beer-Lambert surface opacity: clear shallow banks -> deep glossy water!
-        op_mr = nt.nodes.new("ShaderNodeMapRange")
-        op_mr.interpolation_type = "SMOOTHSTEP"
-        op_mr.inputs["From Min"].default_value = 0.02
-        op_mr.inputs["From Max"].default_value = clarity_depth
-        op_mr.inputs["To Min"].default_value = 1.0 - max_trans
-        op_mr.inputs["To Max"].default_value = 0.96
-        nt.links.new(depth_m, op_mr.inputs["Value"])
+        wave_bump = nt.nodes.new("ShaderNodeBump")
+        nt.links.new(bump_str.outputs["Value"], wave_bump.inputs["Strength"])
+        wave_bump.inputs["Distance"].default_value = 1.0
+        nt.links.new(hl2.outputs["Value"], wave_bump.inputs["Height"])
 
-        trans_cam = nt.nodes.new("ShaderNodeBsdfTransparent")
-        trans_cam.inputs["Color"].default_value = cam_tint
-        mix_cam = nt.nodes.new("ShaderNodeMixShader")
-        nt.links.new(op_mr.outputs["Result"], mix_cam.inputs["Fac"])
-        nt.links.new(trans_cam.outputs["BSDF"], mix_cam.inputs[1])
-        nt.links.new(bsdf.outputs["BSDF"], mix_cam.inputs[2])
+        sb_str = nt.nodes.new("ShaderNodeMath")
+        sb_str.operation = "MULTIPLY"
+        nt.links.new(wind_patch.outputs["Result"], sb_str.inputs[0])
+        sb_str.inputs[1].default_value = 0.72
 
-        # Shadow rays pass cleanly through river/lake/swamp water so sunlit pebbles & tree shadows show!
-        lp = nt.nodes.new("ShaderNodeLightPath")
-        trans_sh = nt.nodes.new("ShaderNodeBsdfTransparent")
-        trans_sh.inputs["Color"].default_value = shadow_tint
-        mix_sh = nt.nodes.new("ShaderNodeMixShader")
-        nt.links.new(lp.outputs["Is Shadow Ray"], mix_sh.inputs["Fac"])
-        nt.links.new(mix_cam.outputs["Shader"], mix_sh.inputs[1])
-        nt.links.new(trans_sh.outputs["BSDF"], mix_sh.inputs[2])
+        smooth_bump = nt.nodes.new("ShaderNodeBump")
+        nt.links.new(sb_str.outputs["Value"], smooth_bump.inputs["Strength"])
+        smooth_bump.inputs["Distance"].default_value = 1.0
+        nt.links.new(wl1_m.outputs["Value"], smooth_bump.inputs["Height"])
 
-        nt.links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
+        lake_rough = nt.nodes.new("ShaderNodeMapRange")
+        lake_rough.clamp = True
+        lake_rough.inputs["From Min"].default_value = 0.04
+        lake_rough.inputs["From Max"].default_value = 1.0
+        lake_rough.inputs["To Min"].default_value = 0.012
+        lake_rough.inputs["To Max"].default_value = 0.048
+        nt.links.new(wind_patch.outputs["Result"], lake_rough.inputs["Value"])
+
+        sh_bsdf = self._add_shadow_caustics_bsdf(
+            nt, pos, depth_m, sigma_rgb, caustic_strength=0.84, max_depth_m=4.6, scale_mul=1.0
+        )
+        surf = self._assemble_physical_water_surface(
+            nt=nt,
+            depth_sock=depth_m,
+            sigma_rgb=sigma_rgb,
+            volume_col_sock=vol_col,
+            wave_normal_sock=wave_bump.outputs["Normal"],
+            smooth_normal_sock=smooth_bump.outputs["Normal"],
+            fresnel_ior=1.44,
+            glossy_roughness=lake_rough.outputs["Result"],
+            refract_roughness=0.018,
+            shadow_bsdf_sock=sh_bsdf,
+            max_refract_trans=0.95,
+            min_reflect=0.048,
+            broad_sheen_weight=0.18,
+            broad_sheen_roughness=0.10,
+        )
+        nt.links.new(surf, out.inputs["Surface"])
 
 
 # =============================================================================
@@ -1599,7 +2285,7 @@ def build_landscape_material(
 
 
 # =============================================================================
-# Bathymetric Endless Ocean Material (Matching Reference Palette + Cycles RT)
+# Showpiece Bathymetric Endless Ocean Material (Snell Refraction + Caustics + Swells)
 # =============================================================================
 
 def build_ocean_material(gw: Any, mlib: MaterialLibrary) -> bpy.types.Material:
@@ -1607,10 +2293,12 @@ def build_ocean_material(gw: Any, mlib: MaterialLibrary) -> bpy.types.Material:
     nt = mat.node_tree
     nt.nodes.clear()
     out = nt.nodes.new("ShaderNodeOutputMaterial")
-    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
 
     geom = nt.nodes.new("ShaderNodeNewGeometry")
     pos = geom.outputs["Position"]
+
+    # 1. Exact continuous water depth in meters from 16-bit global heightmap + smooth wide-shelf depth
+    depth_m = mlib._seabed_depth_socket(nt, pos)
 
     uv_sock = mlib._world_uv_node(nt, pos)
     depth_tex = nt.nodes.new("ShaderNodeTexImage")
@@ -1624,15 +2312,14 @@ def build_ocean_material(gw: Any, mlib: MaterialLibrary) -> bpy.types.Material:
 
     dsep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(depth_tex.outputs["Color"], dsep.inputs["Color"])
-    local_d = dsep.outputs["Red"]    # Local sharp reef/beach depth
-    smooth_d = dsep.outputs["Green"] # Wide shelf bathymetry halo
-    clarity = dsep.outputs["Blue"]   # Beer-Lambert shallow clarity exp(-0.42 * depth_m)
+    local_d = dsep.outputs["Red"]
+    smooth_d = dsep.outputs["Green"]
 
-    # Blend local depth with smooth shelf depth (local dominates in shallows, smooth in deep sea!)
     shelf_blend = nt.nodes.new("ShaderNodeMapRange")
     shelf_blend.interpolation_type = "SMOOTHSTEP"
+    shelf_blend.clamp = True
     shelf_blend.inputs["From Min"].default_value = 0.14
-    shelf_blend.inputs["From Max"].default_value = 0.36
+    shelf_blend.inputs["From Max"].default_value = 0.38
     shelf_blend.inputs["To Min"].default_value = 0.0
     shelf_blend.inputs["To Max"].default_value = 0.85
     nt.links.new(local_d, shelf_blend.inputs["Value"])
@@ -1643,20 +2330,20 @@ def build_ocean_material(gw: Any, mlib: MaterialLibrary) -> bpy.types.Material:
     nt.links.new(local_d, eff_depth.inputs[2])
     nt.links.new(smooth_d, eff_depth.inputs[3])
 
-    # Calibrated Caribbean reef aquamarine -> rich marine teal -> deep sapphire-navy matching overview.png!
+    # 2. Bathymetric water volume scattering palette (faithful to Gateway overview.png!)
     ramp = nt.nodes.new("ShaderNodeValToRGB")
     cr = ramp.color_ramp
     cr.elements[0].position = 0.00
-    cr.elements[0].color = (0.020, 0.140, 0.132, 1.0)
+    cr.elements[0].color = (0.018, 0.145, 0.138, 1.0)   # Crystal shallow aquamarine
     cr.elements[1].position = 0.20
-    cr.elements[1].color = (0.0042, 0.052, 0.074, 1.0)
+    cr.elements[1].color = (0.0040, 0.056, 0.080, 1.0)  # Vibrant marine teal
     e2 = cr.elements.new(0.46)
-    e2.color = (0.0016, 0.017, 0.040, 1.0)
-    e3 = cr.elements.new(0.80)
-    e3.color = (0.0008, 0.0062, 0.021, 1.0)
+    e2.color = (0.0016, 0.019, 0.044, 1.0)              # Deep ocean cerulean
+    e3 = cr.elements.new(0.82)
+    e3.color = (0.0009, 0.0072, 0.025, 1.0)             # Rich pelagic sapphire-navy
     nt.links.new(eff_depth.outputs[0], ramp.inputs["Fac"])
 
-    # Subtle macro deep-ocean current variation (matches rich currents in reference overview!)
+    # Subtle macro deep-ocean current modulation
     cur_n = nt.nodes.new("ShaderNodeTexNoise")
     cur_n.inputs["Scale"].default_value = 0.00055
     cur_n.inputs["Detail"].default_value = 4.0
@@ -1666,130 +2353,425 @@ def build_ocean_material(gw: Any, mlib: MaterialLibrary) -> bpy.types.Material:
         nt,
         "MIX",
         cur_n.outputs["Fac"],
-        (0.82, 0.86, 0.92, 1.0),
-        (1.20, 1.24, 1.18, 1.0),
+        (0.84, 0.88, 0.94, 1.0),
+        (1.18, 1.22, 1.16, 1.0),
     )
     ocean_body = mlib._mix_color(nt, "MULTIPLY", 1.0, ramp.outputs["Color"], cur_tint)
 
-    # Organic coastal surf foam along shallow beaches (local_d in 0.01..0.09)
-    foam_noise = nt.nodes.new("ShaderNodeTexNoise")
-    foam_noise.inputs["Scale"].default_value = 0.18
-    foam_noise.inputs["Detail"].default_value = 7.0
-    foam_noise.inputs["Roughness"].default_value = 0.65
-    nt.links.new(pos, foam_noise.inputs["Vector"])
+    # Open-coast exposure mask derived from wide-shelf smooth_d (ocean_depth_4096.png G channel):
+    #   SE Swamp / sheltered delta channels: smooth_d 0.10..0.25 -> exposure ~0.00..0.05 (calm!)
+    #   Exposed ocean beaches / headlands:   smooth_d 0.35..1.00 -> exposure 0.60..1.00 (surf!)
+    open_coast = nt.nodes.new("ShaderNodeMapRange")
+    open_coast.interpolation_type = "SMOOTHSTEP"
+    open_coast.clamp = True
+    open_coast.inputs["From Min"].default_value = 0.24
+    open_coast.inputs["From Max"].default_value = 0.44
+    open_coast.inputs["To Min"].default_value = 0.0
+    open_coast.inputs["To Max"].default_value = 1.0
+    nt.links.new(smooth_d, open_coast.inputs["Value"])
 
-    shore_mask = nt.nodes.new("ShaderNodeMapRange")
-    shore_mask.interpolation_type = "SMOOTHSTEP"
-    shore_mask.inputs["From Min"].default_value = 0.09
-    shore_mask.inputs["From Max"].default_value = 0.012
-    shore_mask.inputs["To Min"].default_value = 0.0
-    shore_mask.inputs["To Max"].default_value = 1.0
-    nt.links.new(local_d, shore_mask.inputs["Value"])
+    # 3. Sculptural directional multi-spectrum ocean swells + cross-chop + wind wavelets + capillary ripples
+    # Organic macro domain warp bends swell trains naturally around coves & headlands (zero straight stripes!)
+    warped_macro = mlib._domain_warp_pos(nt, pos, warp_scale=0.0048, warp_amp=16.0, detail=2.2)
+    warped_med = mlib._domain_warp_pos(nt, pos, warp_scale=0.026, warp_amp=2.8, detail=3.0)
 
-    foam_mul = nt.nodes.new("ShaderNodeMath")
-    foam_mul.operation = "MULTIPLY"
-    nt.links.new(shore_mask.outputs["Result"], foam_mul.inputs[0])
-    nt.links.new(foam_noise.outputs["Fac"], foam_mul.inputs[1])
+    # Wave packet envelope modulates swell amplitude organically across the sea (~180m packets)
+    packet_n = nt.nodes.new("ShaderNodeTexNoise")
+    packet_n.inputs["Scale"].default_value = 0.0052
+    packet_n.inputs["Detail"].default_value = 3.0
+    nt.links.new(pos, packet_n.inputs["Vector"])
+    packet_amp = nt.nodes.new("ShaderNodeMapRange")
+    packet_amp.clamp = True
+    packet_amp.inputs["From Min"].default_value = 0.24
+    packet_amp.inputs["From Max"].default_value = 0.78
+    packet_amp.inputs["To Min"].default_value = 0.66
+    packet_amp.inputs["To Max"].default_value = 1.32
+    nt.links.new(packet_n.outputs["Fac"], packet_amp.inputs["Value"])
 
-    foam_ramp = nt.nodes.new("ShaderNodeMapRange")
-    foam_ramp.interpolation_type = "SMOOTHSTEP"
-    foam_ramp.inputs["From Min"].default_value = 0.30
-    foam_ramp.inputs["From Max"].default_value = 0.62
-    foam_ramp.inputs["To Min"].default_value = 0.0
-    foam_ramp.inputs["To Max"].default_value = 0.68
-    nt.links.new(foam_mul.outputs["Value"], foam_ramp.inputs["Value"])
+    # Train 1: Primary ~42m directional swell (rot 26 deg, 3.0x stretched along crests)
+    s_primary = mlib._aniso_wave_octave(nt, warped_macro, 26.0, 1.0 / 42.0, 1.0 / 126.0, detail=4.0, roughness=0.52)
+    # Train 2: Secondary ~14m cross-swell chop (rot -40 deg, 2.4x stretched -> diamond facets!)
+    s_cross = mlib._aniso_wave_octave(nt, warped_macro, -40.0, 1.0 / 14.0, 1.0 / 34.0, detail=5.0, roughness=0.56)
+    # Train 3: Local ~3.4m wind wavelets (rot 108 deg, 2.0x stretched -> crisp sun-glint facets!)
+    s_wind = mlib._aniso_wave_octave(nt, warped_med, 108.0, 1.0 / 3.4, 1.0 / 6.8, detail=5.0, roughness=0.60)
+    # Train 4: Fine ~0.72m micro-capillary ripples
+    s_cap = nt.nodes.new("ShaderNodeTexNoise")
+    s_cap.inputs["Scale"].default_value = 1.40
+    s_cap.inputs["Detail"].default_value = 6.0
+    s_cap.inputs["Roughness"].default_value = 0.62
+    nt.links.new(pos, s_cap.inputs["Vector"])
 
-    water_col = mlib._mix_color(nt, "MIX", foam_ramp.outputs["Result"], ocean_body, (0.86, 0.94, 0.97, 1.0))
-    nt.links.new(water_col, bsdf.inputs["Base Color"])
-    bsdf.inputs["IOR"].default_value = 1.333
-    bsdf.inputs["Specular IOR Level"].default_value = 0.26
+    # Depth + coastal sheltering: calm sheltered mangrove estuaries & coves, rolling open-sea swells
+    depth_sh = nt.nodes.new("ShaderNodeMapRange")
+    depth_sh.interpolation_type = "SMOOTHSTEP"
+    depth_sh.clamp = True
+    depth_sh.inputs["From Min"].default_value = 0.25
+    depth_sh.inputs["From Max"].default_value = 4.5
+    depth_sh.inputs["To Min"].default_value = 0.24
+    depth_sh.inputs["To Max"].default_value = 1.0
+    nt.links.new(depth_m, depth_sh.inputs["Value"])
 
-    # Roughness: silky rippled sea waves (0.085), rougher over surf foam (0.40)
-    r_mix = nt.nodes.new("ShaderNodeMix")
-    r_mix.data_type = "FLOAT"
-    nt.links.new(foam_ramp.outputs["Result"], r_mix.inputs["Factor"])
-    r_mix.inputs[2].default_value = 0.085
-    r_mix.inputs[3].default_value = 0.40
-    nt.links.new(r_mix.outputs[0], bsdf.inputs["Roughness"])
+    exp_sh = nt.nodes.new("ShaderNodeMapRange")
+    exp_sh.clamp = True
+    exp_sh.inputs["From Min"].default_value = 0.0
+    exp_sh.inputs["From Max"].default_value = 1.0
+    exp_sh.inputs["To Min"].default_value = 0.34
+    exp_sh.inputs["To Max"].default_value = 1.0
+    nt.links.new(open_coast.outputs["Result"], exp_sh.inputs["Value"])
 
-    # Multi-scale world-space ocean swells + wind chop + ripples (100% tile-seamless!)
-    w_macro = nt.nodes.new("ShaderNodeTexNoise")
-    w_macro.inputs["Scale"].default_value = 0.012
-    w_macro.inputs["Detail"].default_value = 5.0
-    w_macro.inputs["Roughness"].default_value = 0.55
-    nt.links.new(pos, w_macro.inputs["Vector"])
+    shelter = nt.nodes.new("ShaderNodeMath")
+    shelter.operation = "MULTIPLY"
+    nt.links.new(depth_sh.outputs["Result"], shelter.inputs[0])
+    nt.links.new(exp_sh.outputs["Result"], shelter.inputs[1])
 
-    w_big = nt.nodes.new("ShaderNodeTexNoise")
-    w_big.inputs["Scale"].default_value = 0.068
-    w_big.inputs["Detail"].default_value = 6.0
-    w_big.inputs["Roughness"].default_value = 0.56
-    nt.links.new(pos, w_big.inputs["Vector"])
+    # Convert each wave octave to its true physical meter amplitude so ShaderNodeBump(Distance=1.0)
+    # produces physically accurate 10..26 deg slopes across ALL wavelengths (42m swells down to 0.7m ripples)!
+    p_m = nt.nodes.new("ShaderNodeMath")
+    p_m.operation = "MULTIPLY"
+    nt.links.new(s_primary, p_m.inputs[0])
+    p_m.inputs[1].default_value = 10.5
 
-    w_med = nt.nodes.new("ShaderNodeTexNoise")
-    w_med.inputs["Scale"].default_value = 0.36
-    w_med.inputs["Detail"].default_value = 5.0
-    w_med.inputs["Roughness"].default_value = 0.60
-    nt.links.new(pos, w_med.inputs["Vector"])
+    swell_m_raw = nt.nodes.new("ShaderNodeMath")
+    swell_m_raw.operation = "MULTIPLY_ADD"
+    nt.links.new(s_cross, swell_m_raw.inputs[0])
+    swell_m_raw.inputs[1].default_value = 3.2
+    nt.links.new(p_m.outputs["Value"], swell_m_raw.inputs[2])
 
-    w_add0 = nt.nodes.new("ShaderNodeMath")
-    w_add0.operation = "MULTIPLY_ADD"
-    nt.links.new(w_big.outputs["Fac"], w_add0.inputs[0])
-    w_add0.inputs[1].default_value = 0.65
-    nt.links.new(w_macro.outputs["Fac"], w_add0.inputs[2])
+    swell_m = nt.nodes.new("ShaderNodeMath")
+    swell_m.operation = "MULTIPLY"
+    nt.links.new(swell_m_raw.outputs["Value"], swell_m.inputs[0])
+    nt.links.new(shelter.outputs["Value"], swell_m.inputs[1])
 
-    w_add2 = nt.nodes.new("ShaderNodeMath")
-    w_add2.operation = "MULTIPLY_ADD"
-    nt.links.new(w_med.outputs["Fac"], w_add2.inputs[0])
-    w_add2.inputs[1].default_value = 0.35
-    nt.links.new(w_add0.outputs["Value"], w_add2.inputs[2])
+    chop_m = nt.nodes.new("ShaderNodeMath")
+    chop_m.operation = "MULTIPLY_ADD"
+    nt.links.new(s_wind, chop_m.inputs[0])
+    chop_m.inputs[1].default_value = 0.72
+    nt.links.new(swell_m.outputs["Value"], chop_m.inputs[2])
 
-    bump = nt.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.38
-    bump.inputs["Distance"].default_value = 0.45
-    nt.links.new(w_add2.outputs["Value"], bump.inputs["Height"])
-    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    total_h_m = nt.nodes.new("ShaderNodeMath")
+    total_h_m.operation = "MULTIPLY_ADD"
+    nt.links.new(s_cap.outputs["Fac"], total_h_m.inputs[0])
+    total_h_m.inputs[1].default_value = 0.085
+    nt.links.new(chop_m.outputs["Value"], total_h_m.inputs[2])
 
-    # Shallow Beer-Lambert translucency (reveals sunlit reefs, sandbars, mangrove shoals!)
-    inv_foam = nt.nodes.new("ShaderNodeMath")
-    inv_foam.operation = "SUBTRACT"
-    inv_foam.inputs[0].default_value = 1.0
-    nt.links.new(foam_ramp.outputs["Result"], inv_foam.inputs[1])
+    total_h_pkt = nt.nodes.new("ShaderNodeMath")
+    total_h_pkt.operation = "MULTIPLY"
+    nt.links.new(total_h_m.outputs["Value"], total_h_pkt.inputs[0])
+    nt.links.new(packet_amp.outputs["Result"], total_h_pkt.inputs[1])
 
-    clar_scaled = nt.nodes.new("ShaderNodeMath")
-    clar_scaled.operation = "MULTIPLY"
-    nt.links.new(clarity, clar_scaled.inputs[0])
-    clar_scaled.inputs[1].default_value = 0.78
+    # Sculptural physical wave normal (Distance=1.0 because height is in true physical meters!)
+    wave_bump = nt.nodes.new("ShaderNodeBump")
+    wave_bump.inputs["Strength"].default_value = 0.90
+    wave_bump.inputs["Distance"].default_value = 1.0
+    nt.links.new(total_h_pkt.outputs["Value"], wave_bump.inputs["Height"])
 
-    trans_fac = nt.nodes.new("ShaderNodeMath")
-    trans_fac.operation = "MULTIPLY"
-    trans_fac.use_clamp = True
-    nt.links.new(clar_scaled.outputs["Value"], trans_fac.inputs[0])
-    nt.links.new(inv_foam.outputs["Value"], trans_fac.inputs[1])
+    # Smooth macro-swell normal for water volume body shading & broad sky-reflection ribbons
+    smooth_bump = nt.nodes.new("ShaderNodeBump")
+    smooth_bump.inputs["Strength"].default_value = 0.84
+    smooth_bump.inputs["Distance"].default_value = 1.0
+    nt.links.new(swell_m.outputs["Value"], smooth_bump.inputs["Height"])
 
-    # Opacity = 1 - trans_fac
-    op_fac = nt.nodes.new("ShaderNodeMath")
-    op_fac.operation = "SUBTRACT"
-    op_fac.use_clamp = True
-    op_fac.inputs[0].default_value = 1.0
-    nt.links.new(trans_fac.outputs["Value"], op_fac.inputs[1])
+    # Normalized swell crest metric for windward aquamarine glow & sparse whitecaps
+    swell_norm_raw = nt.nodes.new("ShaderNodeMath")
+    swell_norm_raw.operation = "MULTIPLY_ADD"
+    nt.links.new(s_cross, swell_norm_raw.inputs[0])
+    swell_norm_raw.inputs[1].default_value = 0.65
+    nt.links.new(s_primary, swell_norm_raw.inputs[2])
 
-    trans_cam = nt.nodes.new("ShaderNodeBsdfTransparent")
-    trans_cam.inputs["Color"].default_value = (0.58, 0.92, 0.88, 1.0)
-    mix_cam = nt.nodes.new("ShaderNodeMixShader")
-    nt.links.new(op_fac.outputs["Value"], mix_cam.inputs["Fac"])
-    nt.links.new(trans_cam.outputs["BSDF"], mix_cam.inputs[1])
-    nt.links.new(bsdf.outputs["BSDF"], mix_cam.inputs[2])
+    swell_mod = nt.nodes.new("ShaderNodeMath")
+    swell_mod.operation = "MULTIPLY"
+    nt.links.new(swell_norm_raw.outputs["Value"], swell_mod.inputs[0])
+    nt.links.new(shelter.outputs["Value"], swell_mod.inputs[1])
 
-    # Shadow rays pass cleanly through coastal shallows so sunlight & mangrove shadows hit seabed!
-    lp = nt.nodes.new("ShaderNodeLightPath")
-    trans_sh = nt.nodes.new("ShaderNodeBsdfTransparent")
-    trans_sh.inputs["Color"].default_value = (0.64, 0.94, 0.92, 1.0)
-    mix_sh = nt.nodes.new("ShaderNodeMixShader")
-    nt.links.new(lp.outputs["Is Shadow Ray"], mix_sh.inputs["Fac"])
-    nt.links.new(mix_cam.outputs["Shader"], mix_sh.inputs[1])
-    nt.links.new(trans_sh.outputs["BSDF"], mix_sh.inputs[2])
+    # Subtle sunlit aquamarine subsurface translucency on exposed windward swell crests!
+    crest_norm = nt.nodes.new("ShaderNodeMapRange")
+    crest_norm.interpolation_type = "SMOOTHSTEP"
+    crest_norm.clamp = True
+    crest_norm.inputs["From Min"].default_value = 0.92
+    crest_norm.inputs["From Max"].default_value = 1.40
+    crest_norm.inputs["To Min"].default_value = 0.0
+    crest_norm.inputs["To Max"].default_value = 1.0
+    nt.links.new(swell_mod.outputs["Value"], crest_norm.inputs["Value"])
 
-    nt.links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
+    crest_exp = nt.nodes.new("ShaderNodeMath")
+    crest_exp.operation = "MULTIPLY"
+    nt.links.new(crest_norm.outputs["Result"], crest_exp.inputs[0])
+    nt.links.new(open_coast.outputs["Result"], crest_exp.inputs[1])
+
+    crest_glow_fac = nt.nodes.new("ShaderNodeMath")
+    crest_glow_fac.operation = "MULTIPLY"
+    nt.links.new(crest_exp.outputs["Value"], crest_glow_fac.inputs[0])
+    crest_glow_fac.inputs[1].default_value = 0.36
+    ocean_body = mlib._mix_color(nt, "ADD", crest_glow_fac.outputs["Value"], ocean_body, (0.009, 0.056, 0.068, 1.0))
+
+    # 4. Organic Exposure-Gated Shoreline Swash + Broken Shoaling Surf + Sparse Wind Whitecaps
+    # Prevent foam from leaking onto dry inland terrain (>0.0m above ocean surface)
+    wet_only = nt.nodes.new("ShaderNodeMapRange")
+    wet_only.interpolation_type = "SMOOTHSTEP"
+    wet_only.clamp = True
+    wet_only.inputs["From Min"].default_value = 0.005
+    wet_only.inputs["From Max"].default_value = 0.06
+    wet_only.inputs["To Min"].default_value = 0.0
+    wet_only.inputs["To Max"].default_value = 1.0
+    nt.links.new(depth_m, wet_only.inputs["Value"])
+
+    # Fine multi-scale bubbly seafoam breakup (zero coarse polygonal Voronoi cracks!)
+    foam_patch = nt.nodes.new("ShaderNodeTexNoise")
+    foam_patch.inputs["Scale"].default_value = 0.055
+    foam_patch.inputs["Detail"].default_value = 5.0
+    foam_patch.inputs["Roughness"].default_value = 0.62
+    nt.links.new(warped_med, foam_patch.inputs["Vector"])
+
+    foam_churn = nt.nodes.new("ShaderNodeTexNoise")
+    foam_churn.inputs["Scale"].default_value = 0.52
+    foam_churn.inputs["Detail"].default_value = 8.0
+    foam_churn.inputs["Roughness"].default_value = 0.68
+    nt.links.new(warped_med, foam_churn.inputs["Vector"])
+
+    foam_bubbles = nt.nodes.new("ShaderNodeTexNoise")
+    foam_bubbles.inputs["Scale"].default_value = 4.2
+    foam_bubbles.inputs["Detail"].default_value = 6.0
+    foam_bubbles.inputs["Roughness"].default_value = 0.72
+    nt.links.new(pos, foam_bubbles.inputs["Vector"])
+
+    # Layer A: Soft feathery shore swash (0.02..0.48m, zero on inland swamps, lacy on open beaches)
+    swash_depth = nt.nodes.new("ShaderNodeMapRange")
+    swash_depth.interpolation_type = "SMOOTHSTEP"
+    swash_depth.clamp = True
+    swash_depth.inputs["From Min"].default_value = 0.48
+    swash_depth.inputs["From Max"].default_value = 0.025
+    swash_depth.inputs["To Min"].default_value = 0.0
+    swash_depth.inputs["To Max"].default_value = 1.0
+    nt.links.new(depth_m, swash_depth.inputs["Value"])
+
+    swash_exp = nt.nodes.new("ShaderNodeMapRange")
+    swash_exp.interpolation_type = "SMOOTHSTEP"
+    swash_exp.clamp = True
+    swash_exp.inputs["From Min"].default_value = 0.18
+    swash_exp.inputs["From Max"].default_value = 0.42
+    swash_exp.inputs["To Min"].default_value = 0.0
+    swash_exp.inputs["To Max"].default_value = 1.0
+    nt.links.new(smooth_d, swash_exp.inputs["Value"])
+
+    sw1 = nt.nodes.new("ShaderNodeMath")
+    sw1.operation = "MULTIPLY"
+    nt.links.new(swash_depth.outputs["Result"], sw1.inputs[0])
+    nt.links.new(foam_churn.outputs["Fac"], sw1.inputs[1])
+
+    sw2 = nt.nodes.new("ShaderNodeMath")
+    sw2.operation = "MULTIPLY"
+    nt.links.new(sw1.outputs["Value"], sw2.inputs[0])
+    nt.links.new(foam_bubbles.outputs["Fac"], sw2.inputs[1])
+
+    sw_remapped = nt.nodes.new("ShaderNodeMapRange")
+    sw_remapped.interpolation_type = "SMOOTHSTEP"
+    sw_remapped.clamp = True
+    sw_remapped.inputs["From Min"].default_value = 0.10
+    sw_remapped.inputs["From Max"].default_value = 0.38
+    sw_remapped.inputs["To Min"].default_value = 0.0
+    sw_remapped.inputs["To Max"].default_value = 0.68
+    nt.links.new(sw2.outputs["Value"], sw_remapped.inputs["Value"])
+
+    foam_swash = nt.nodes.new("ShaderNodeMath")
+    foam_swash.operation = "MULTIPLY"
+    nt.links.new(sw_remapped.outputs["Result"], foam_swash.inputs[0])
+    nt.links.new(swash_exp.outputs["Result"], foam_swash.inputs[1])
+
+    # Layer B: Organic broken shoaling surf arcs (0.55..2.3m, STRICTLY on exposed ocean beaches!)
+    brk_warp = nt.nodes.new("ShaderNodeTexNoise")
+    brk_warp.inputs["Scale"].default_value = 0.022
+    brk_warp.inputs["Detail"].default_value = 4.0
+    nt.links.new(pos, brk_warp.inputs["Vector"])
+
+    brk_phase = nt.nodes.new("ShaderNodeMath")
+    brk_phase.operation = "MULTIPLY_ADD"
+    nt.links.new(depth_m, brk_phase.inputs[0])
+    brk_phase.inputs[1].default_value = 3.8
+    brk_off = nt.nodes.new("ShaderNodeMath")
+    brk_off.operation = "MULTIPLY"
+    nt.links.new(brk_warp.outputs["Fac"], brk_off.inputs[0])
+    brk_off.inputs[1].default_value = 5.4
+    nt.links.new(brk_off.outputs["Value"], brk_phase.inputs[2])
+
+    brk_sin = nt.nodes.new("ShaderNodeMath")
+    brk_sin.operation = "SINE"
+    nt.links.new(brk_phase.outputs["Value"], brk_sin.inputs[0])
+
+    brk_crest = nt.nodes.new("ShaderNodeMapRange")
+    brk_crest.interpolation_type = "SMOOTHSTEP"
+    brk_crest.clamp = True
+    brk_crest.inputs["From Min"].default_value = 0.72
+    brk_crest.inputs["From Max"].default_value = 0.99
+    nt.links.new(brk_sin.outputs["Value"], brk_crest.inputs["Value"])
+
+    brk_in = nt.nodes.new("ShaderNodeMapRange")
+    brk_in.interpolation_type = "SMOOTHSTEP"
+    brk_in.clamp = True
+    brk_in.inputs["From Min"].default_value = 0.45
+    brk_in.inputs["From Max"].default_value = 0.95
+    nt.links.new(depth_m, brk_in.inputs["Value"])
+
+    brk_out = nt.nodes.new("ShaderNodeMapRange")
+    brk_out.interpolation_type = "SMOOTHSTEP"
+    brk_out.clamp = True
+    brk_out.inputs["From Min"].default_value = 1.35
+    brk_out.inputs["From Max"].default_value = 2.45
+    brk_out.inputs["To Min"].default_value = 1.0
+    brk_out.inputs["To Max"].default_value = 0.0
+    nt.links.new(depth_m, brk_out.inputs["Value"])
+
+    brk_band = nt.nodes.new("ShaderNodeMath")
+    brk_band.operation = "MULTIPLY"
+    nt.links.new(brk_in.outputs["Result"], brk_band.inputs[0])
+    nt.links.new(brk_out.outputs["Result"], brk_band.inputs[1])
+
+    # Break wave lines into irregular frothy arcs & bubbly trails (never smooth white ovals!)
+    brk_p_gate = nt.nodes.new("ShaderNodeMapRange")
+    brk_p_gate.interpolation_type = "SMOOTHSTEP"
+    brk_p_gate.clamp = True
+    brk_p_gate.inputs["From Min"].default_value = 0.36
+    brk_p_gate.inputs["From Max"].default_value = 0.72
+    nt.links.new(foam_patch.outputs["Fac"], brk_p_gate.inputs["Value"])
+
+    brk_f1 = nt.nodes.new("ShaderNodeMath")
+    brk_f1.operation = "MULTIPLY"
+    nt.links.new(brk_crest.outputs["Result"], brk_f1.inputs[0])
+    nt.links.new(brk_band.outputs["Value"], brk_f1.inputs[1])
+
+    brk_f2 = nt.nodes.new("ShaderNodeMath")
+    brk_f2.operation = "MULTIPLY"
+    nt.links.new(brk_f1.outputs["Value"], brk_f2.inputs[0])
+    nt.links.new(brk_p_gate.outputs["Result"], brk_f2.inputs[1])
+
+    brk_f3 = nt.nodes.new("ShaderNodeMath")
+    brk_f3.operation = "MULTIPLY"
+    nt.links.new(brk_f2.outputs["Value"], brk_f3.inputs[0])
+    nt.links.new(foam_churn.outputs["Fac"], brk_f3.inputs[1])
+
+    brk_f4 = nt.nodes.new("ShaderNodeMath")
+    brk_f4.operation = "MULTIPLY"
+    nt.links.new(brk_f3.outputs["Value"], brk_f4.inputs[0])
+    nt.links.new(foam_bubbles.outputs["Fac"], brk_f4.inputs[1])
+
+    brk_remapped = nt.nodes.new("ShaderNodeMapRange")
+    brk_remapped.interpolation_type = "SMOOTHSTEP"
+    brk_remapped.clamp = True
+    brk_remapped.inputs["From Min"].default_value = 0.08
+    brk_remapped.inputs["From Max"].default_value = 0.32
+    brk_remapped.inputs["To Min"].default_value = 0.0
+    brk_remapped.inputs["To Max"].default_value = 0.48
+    nt.links.new(brk_f4.outputs["Value"], brk_remapped.inputs["Value"])
+
+    foam_breaker = nt.nodes.new("ShaderNodeMath")
+    foam_breaker.operation = "MULTIPLY"
+    nt.links.new(brk_remapped.outputs["Result"], foam_breaker.inputs[0])
+    nt.links.new(open_coast.outputs["Result"], foam_breaker.inputs[1])
+
+    # Layer C: Subtle sparse open-sea wind whitecaps on highest swell crests (depth > 4.5m)
+    wc_depth = nt.nodes.new("ShaderNodeMapRange")
+    wc_depth.interpolation_type = "SMOOTHSTEP"
+    wc_depth.clamp = True
+    wc_depth.inputs["From Min"].default_value = 4.2
+    wc_depth.inputs["From Max"].default_value = 9.5
+    nt.links.new(depth_m, wc_depth.inputs["Value"])
+
+    wc_streak = mlib._aniso_wave_octave(nt, warped_med, 26.0, 0.10, 0.28, detail=5.0, roughness=0.66)
+    wc_peak = nt.nodes.new("ShaderNodeMapRange")
+    wc_peak.interpolation_type = "SMOOTHSTEP"
+    wc_peak.clamp = True
+    wc_peak.inputs["From Min"].default_value = 0.62
+    wc_peak.inputs["From Max"].default_value = 0.96
+    nt.links.new(crest_norm.outputs["Result"], wc_peak.inputs["Value"])
+
+    wc_m1 = nt.nodes.new("ShaderNodeMath")
+    wc_m1.operation = "MULTIPLY"
+    nt.links.new(wc_peak.outputs["Result"], wc_m1.inputs[0])
+    nt.links.new(wc_streak, wc_m1.inputs[1])
+
+    wc_m2 = nt.nodes.new("ShaderNodeMath")
+    wc_m2.operation = "MULTIPLY"
+    nt.links.new(wc_m1.outputs["Value"], wc_m2.inputs[0])
+    nt.links.new(wc_depth.outputs["Result"], wc_m2.inputs[1])
+
+    wc_remapped = nt.nodes.new("ShaderNodeMapRange")
+    wc_remapped.interpolation_type = "SMOOTHSTEP"
+    wc_remapped.clamp = True
+    wc_remapped.inputs["From Min"].default_value = 0.44
+    wc_remapped.inputs["From Max"].default_value = 0.74
+    wc_remapped.inputs["To Min"].default_value = 0.0
+    wc_remapped.inputs["To Max"].default_value = 0.34
+    nt.links.new(wc_m2.outputs["Value"], wc_remapped.inputs["Value"])
+
+    foam_whitecap = nt.nodes.new("ShaderNodeMath")
+    foam_whitecap.operation = "MULTIPLY"
+    nt.links.new(wc_remapped.outputs["Result"], foam_whitecap.inputs[0])
+    nt.links.new(open_coast.outputs["Result"], foam_whitecap.inputs[1])
+
+    # Combine all 3 foam layers cleanly & gate by wet_only
+    f_ab = nt.nodes.new("ShaderNodeMath")
+    f_ab.operation = "MAXIMUM"
+    nt.links.new(foam_swash.outputs["Value"], f_ab.inputs[0])
+    nt.links.new(foam_breaker.outputs["Value"], f_ab.inputs[1])
+
+    f_abc = nt.nodes.new("ShaderNodeMath")
+    f_abc.operation = "MAXIMUM"
+    nt.links.new(f_ab.outputs["Value"], f_abc.inputs[0])
+    nt.links.new(foam_whitecap.outputs["Value"], f_abc.inputs[1])
+
+    foam_total = nt.nodes.new("ShaderNodeMath")
+    foam_total.operation = "MULTIPLY"
+    foam_total.use_clamp = True
+    nt.links.new(f_abc.outputs["Value"], foam_total.inputs[0])
+    nt.links.new(wet_only.outputs["Result"], foam_total.inputs[1])
+
+    foam_bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    foam_bsdf.inputs["Base Color"].default_value = (0.84, 0.91, 0.95, 1.0)
+    foam_bsdf.inputs["Roughness"].default_value = 0.52
+    foam_bsdf.inputs["Specular IOR Level"].default_value = 0.18
+    nt.links.new(smooth_bump.outputs["Normal"], foam_bsdf.inputs["Normal"])
+
+    # 5. Physical RGB Beer-Lambert + True Snell Refraction (IOR 1.333) + Dual-Lobe Glossy + Shadow Caustics!
+    # Red attenuates fastest (~1.4m), green medium (~4.5m), blue deepest (~7.5m).
+    # Gate ocean caustics softly in inland marsh flats (smooth_d < 0.15) while keeping sandy coasts luminous!
+    caust_exp = nt.nodes.new("ShaderNodeMapRange")
+    caust_exp.interpolation_type = "SMOOTHSTEP"
+    caust_exp.clamp = True
+    caust_exp.inputs["From Min"].default_value = 0.11
+    caust_exp.inputs["From Max"].default_value = 0.28
+    caust_exp.inputs["To Min"].default_value = 0.18
+    caust_exp.inputs["To Max"].default_value = 1.0
+    nt.links.new(smooth_d, caust_exp.inputs["Value"])
+
+    ocean_sigma = (0.72, 0.22, 0.14)
+    sh_bsdf = mlib._add_shadow_caustics_bsdf(
+        nt,
+        pos,
+        depth_m,
+        ocean_sigma,
+        caustic_strength=0.94,
+        max_depth_m=4.8,
+        scale_mul=0.95,
+        exposure_sock=caust_exp.outputs["Result"],
+    )
+    surf = mlib._assemble_physical_water_surface(
+        nt=nt,
+        depth_sock=depth_m,
+        sigma_rgb=ocean_sigma,
+        volume_col_sock=ocean_body,
+        wave_normal_sock=wave_bump.outputs["Normal"],
+        smooth_normal_sock=smooth_bump.outputs["Normal"],
+        fresnel_ior=1.36,
+        glossy_roughness=0.026,
+        refract_roughness=0.022,
+        foam_mask_sock=foam_total.outputs["Value"],
+        foam_bsdf_sock=foam_bsdf.outputs["BSDF"],
+        shadow_bsdf_sock=sh_bsdf,
+        max_refract_trans=0.96,
+        min_reflect=0.026,
+        broad_sheen_weight=0.28,
+        broad_sheen_roughness=0.11,
+    )
+    nt.links.new(surf, out.inputs["Surface"])
     return mat
 
 
