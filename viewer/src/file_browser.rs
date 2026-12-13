@@ -4,10 +4,9 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowseTarget {
     MapSource,
-    BlenderExe,
-    CyclesSceneDir,
-    CyclesOutDir,
-    CyclesBlendFile,
+    RendererBin,
+    RenderSceneDir,
+    RenderOutDir,
     DotnetExe,
     ExtractorConfig,
     ExtractorInputDir,

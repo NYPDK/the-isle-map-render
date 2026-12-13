@@ -94,12 +94,12 @@ pub struct MapSource {
     pub world_max: [f32; 2],
     pub total_bytes: u64,
     pub single_file: Option<PathBuf>,
-    /// True when attached to a live Cycles render session or fresh blueprint canvas
+    /// True when attached to a live RT render session or fresh blueprint canvas
     pub is_live_blueprint: bool,
 }
 
 impl MapSource {
-    /// Creates a live blueprint map source for an active Cycles render output directory
+    /// Creates a live blueprint map source for an active RT render output directory
     /// (works even before any tiles or pyramid_manifest.json exist on disk).
     pub fn blueprint_live(
         root: PathBuf,
@@ -296,7 +296,7 @@ impl MapSource {
                 if primary.is_file() {
                     return primary;
                 }
-                // Live-render fallback: Blender writes PNG before background JXL encode finishes
+                // Fallback between JXL and PNG if tiles on disk use the alternate format
                 let alt_ext = if self.format.eq_ignore_ascii_case("jxl") {
                     "png"
                 } else {

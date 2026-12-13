@@ -1,4 +1,4 @@
-# Build and bundle The Isle Map Studio (native Rust UI + NavMesh + Cycles scripts + optional Extractor)
+# Build and bundle The Isle Map Studio (native Rust UI + Vulkan RT Renderer + NavMesh + optional Extractor)
 # into a single portable Windows directory (default: dist\windows\).
 
 [CmdletBinding()]
@@ -47,31 +47,6 @@ function Find-DotnetExecutable {
     return $null
 }
 
-function Find-BlenderExecutable {
-    $cmd = Get-Command blender -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-
-    $roots = @()
-    if ($env:ProgramFiles) {
-        $roots += (Join-Path $env:ProgramFiles "Blender Foundation")
-    }
-    if ($env:LOCALAPPDATA) {
-        $roots += (Join-Path $env:LOCALAPPDATA "Programs\Blender Foundation")
-    }
-
-    $found = @()
-    foreach ($root in $roots) {
-        if (Test-Path $root) {
-            $found += Get-ChildItem -Path $root -Directory -Filter "Blender*" -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName "blender.exe" } |
-                Where-Object { Test-Path $_ }
-        }
-    }
-    if ($found.Count -gt 0) { return $found[0] }
-    return $null
-}
-
 function Get-CargoTargetDir {
     param(
         [string]$CargoExe,
@@ -113,14 +88,6 @@ if ($env:PATH -notlike "*$CargoDir*") {
 $CargoVer = (& $CargoExe --version)
 Write-Host "Cargo     : $CargoVer"
 
-$BlenderExe = Find-BlenderExecutable
-if ($BlenderExe) {
-    $BlenderVer = (& $BlenderExe --version 2>$null | Select-Object -First 1)
-    Write-Host "Blender   : $BlenderVer ($BlenderExe)"
-} else {
-    Write-Host "Blender   : NOT FOUND (required at runtime for Cycles rendering; install Blender 5.x)"
-}
-
 $DotnetExe = Find-DotnetExecutable
 if ($DotnetExe) {
     $DotnetVer = (& $DotnetExe --version 2>$null)
@@ -129,19 +96,27 @@ if ($DotnetExe) {
     Write-Host ".NET SDK  : NOT FOUND (optional; only required to build IsleMapExtractor)"
 }
 
-# 2. Build Rust crates (navmesh + unified Studio viewer)
+# 2. Build Rust crates (navmesh + Vulkan RT renderer + unified Studio viewer)
 $NavMeshManifest = Join-Path $RepoRoot "navmesh\Cargo.toml"
+$RendererManifest = Join-Path $RepoRoot "renderer\Cargo.toml"
 $ViewerManifest = Join-Path $RepoRoot "viewer\Cargo.toml"
 
 Write-Host ""
-Write-Host "[1/4] Building navmesh (release)..."
+Write-Host "[1/5] Building navmesh (release)..."
 & $CargoExe build --release --manifest-path $NavMeshManifest
 if ($LASTEXITCODE -ne 0) {
     throw "navmesh cargo build failed with exit code $LASTEXITCODE"
 }
 
 Write-Host ""
-Write-Host "[2/4] Building unified Studio app (viewer, release)..."
+Write-Host "[2/5] Building native Vulkan RT renderer (release)..."
+& $CargoExe build --release --manifest-path $RendererManifest
+if ($LASTEXITCODE -ne 0) {
+    throw "renderer cargo build failed with exit code $LASTEXITCODE"
+}
+
+Write-Host ""
+Write-Host "[3/5] Building unified Studio app (viewer, release)..."
 & $CargoExe build --release --manifest-path $ViewerManifest
 if ($LASTEXITCODE -ne 0) {
     throw "viewer cargo build failed with exit code $LASTEXITCODE"
@@ -149,16 +124,17 @@ if ($LASTEXITCODE -ne 0) {
 
 # 3. Prepare clean bundle directory
 Write-Host ""
-Write-Host "[3/4] Assembling portable bundle in $OutDir..."
+Write-Host "[4/5] Assembling portable bundle in $OutDir..."
 if (Test-Path $OutDir) {
     Remove-Item -Path $OutDir -Recurse -Force
 }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 $NavMeshTargetDir = Get-CargoTargetDir -CargoExe $CargoExe -ManifestPath $NavMeshManifest
+$RendererTargetDir = Get-CargoTargetDir -CargoExe $CargoExe -ManifestPath $RendererManifest
 $ViewerTargetDir = Get-CargoTargetDir -CargoExe $CargoExe -ManifestPath $ViewerManifest
 
-# Copy Studio / viewer executables (supports isle-map-studio.exe, isle-map-viewer.exe, or both)
+# Copy Studio / viewer executables
 $CopiedViewer = $false
 $ViewerSearchDirs = @(
     (Join-Path $ViewerTargetDir "release"),
@@ -178,6 +154,26 @@ foreach ($binName in @("isle-map-studio.exe", "isle-map-viewer.exe")) {
 }
 if (-not $CopiedViewer) {
     throw "Could not locate built viewer executable (isle-map-studio.exe or isle-map-viewer.exe)."
+}
+
+# Copy native Vulkan RT renderer executable
+$CopiedRenderer = $false
+$RendererSearchDirs = @(
+    (Join-Path $RendererTargetDir "release"),
+    (Join-Path $RepoRoot "target\release"),
+    (Join-Path $RepoRoot "renderer\target\release")
+)
+foreach ($searchDir in $RendererSearchDirs) {
+    $candidate = Join-Path $searchDir "isle-map-render.exe"
+    if (Test-Path $candidate) {
+        Copy-Item -Path $candidate -Destination (Join-Path $OutDir "isle-map-render.exe") -Force
+        Write-Host "  + isle-map-render.exe"
+        $CopiedRenderer = $true
+        break
+    }
+}
+if (-not $CopiedRenderer) {
+    throw "Could not locate built renderer executable (isle-map-render.exe)."
 }
 
 # Copy standalone isle-navmesh.exe CLI
@@ -200,33 +196,6 @@ if (-not $CopiedNavMesh) {
     throw "Could not locate built navmesh executable (isle-navmesh.exe)."
 }
 
-# Copy Blender Cycles orthographic renderer scripts (excluding caches and large generated .blend outputs)
-$BlenderRendererSrc = Join-Path $RepoRoot "blender_renderer"
-if (Test-Path $BlenderRendererSrc) {
-    $BlenderRendererSrc = (Resolve-Path $BlenderRendererSrc).Path
-    $BlenderRendererDst = Join-Path $OutDir "blender_renderer"
-    New-Item -ItemType Directory -Path $BlenderRendererDst -Force | Out-Null
-
-    $ExcludedExts = @(".pyc", ".pyo", ".blend1", ".blend2", ".blend@")
-    Get-ChildItem -Path $BlenderRendererSrc -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring($BlenderRendererSrc.Length).TrimStart('\').TrimStart('/')
-        $ext = $_.Extension.ToLowerInvariant()
-        $inPyCache = $rel -match '(^|[\\/])__pycache__([\\/]|$)'
-        $inTemplates = $rel -match '(^|[\\/])templates[\\/]'
-        if (-not $inPyCache -and ($ExcludedExts -notcontains $ext) -and ($ext -ne ".blend" -or $inTemplates)) {
-            $dstPath = Join-Path $BlenderRendererDst $rel
-            $dstParent = Split-Path -Parent $dstPath
-            if (-not (Test-Path $dstParent)) {
-                New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
-            }
-            Copy-Item -Path $_.FullName -Destination $dstPath -Force
-        }
-    }
-    Write-Host "  + blender_renderer\ scripts"
-} else {
-    Write-Warning "blender_renderer\ directory not found; skipping Cycles scripts."
-}
-
 # Copy config template and docs
 $ExampleCfg = Join-Path $RepoRoot "MapAES\keys_and_mappings.example.json"
 if (Test-Path $ExampleCfg) {
@@ -244,7 +213,7 @@ foreach ($docFile in @("LICENSE", "README.md")) {
 
 # 4. Optional: build and bundle .NET IsleMapExtractor
 Write-Host ""
-Write-Host "[4/4] Building optional .NET extractor..."
+Write-Host "[5/5] Building optional .NET extractor..."
 $ExtractorCsproj = Join-Path $RepoRoot "extractor\IsleMapExtractor.csproj"
 $Cue4ParseCsproj = Join-Path $RepoRoot "vendor\CUE4Parse\CUE4Parse\CUE4Parse.csproj"
 $ExtractorBundled = $false

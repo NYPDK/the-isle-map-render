@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and bundle The Isle Map Studio (native Rust UI + NavMesh + Cycles scripts + optional Extractor)
+# Build and bundle The Isle Map Studio (native Rust UI + Vulkan RT Renderer + NavMesh + optional Extractor)
 # into a single portable Linux directory (default: dist/linux/).
 
 set -euo pipefail
@@ -15,8 +15,8 @@ usage() {
     cat <<'EOF'
 Usage: scripts/build-linux.sh [options]
 
-Builds the native Linux bundle (Studio viewer, NavMesh CLI, Blender Cycles
-scripts, and optional .NET Extractor) into a single portable folder.
+Builds the native Linux bundle (Studio viewer, native Vulkan RT renderer,
+NavMesh CLI, and optional .NET Extractor) into a single portable folder.
 
 Options:
   --out <dir>         Output bundle directory (default: dist/linux)
@@ -91,20 +91,6 @@ find_cargo_target_dir() {
     fi
 }
 
-find_blender() {
-    if command -v blender >/dev/null 2>&1; then
-        command -v blender
-        return 0
-    fi
-    for candidate in "${HOME}/.local/bin/blender" "/usr/bin/blender" "/usr/local/bin/blender" "/opt/blender/blender"; do
-        if [[ -x "${candidate}" ]]; then
-            echo "${candidate}"
-            return 0
-        fi
-    done
-    return 1
-}
-
 find_dotnet() {
     if command -v dotnet >/dev/null 2>&1; then
         command -v dotnet
@@ -133,14 +119,6 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 echo "Cargo     : $(cargo --version)"
 
-BLENDER_BIN=""
-if BLENDER_BIN="$(find_blender)"; then
-    BLENDER_VER="$("${BLENDER_BIN}" --version 2>/dev/null | head -n 1 || echo "unknown")"
-    echo "Blender   : ${BLENDER_VER} (${BLENDER_BIN})"
-else
-    echo "Blender   : NOT FOUND (required at runtime for Cycles rendering; install Blender 5.x)"
-fi
-
 DOTNET_BIN=""
 if DOTNET_BIN="$(find_dotnet)"; then
     echo ".NET SDK  : $("${DOTNET_BIN}" --version 2>/dev/null || echo "found") (${DOTNET_BIN})"
@@ -148,25 +126,30 @@ else
     echo ".NET SDK  : NOT FOUND (optional; only required to build IsleMapExtractor)"
 fi
 
-# 2. Build Rust crates (navmesh + unified Studio viewer)
+# 2. Build Rust crates (navmesh + Vulkan RT renderer + unified Studio viewer)
 echo ""
-echo "[1/4] Building navmesh (release)..."
+echo "[1/5] Building navmesh (release)..."
 cargo build --release --manifest-path "${REPO_ROOT}/navmesh/Cargo.toml"
 
 echo ""
-echo "[2/4] Building unified Studio app (viewer, release)..."
+echo "[2/5] Building native Vulkan RT renderer (release)..."
+cargo build --release --manifest-path "${REPO_ROOT}/renderer/Cargo.toml"
+
+echo ""
+echo "[3/5] Building unified Studio app (viewer, release)..."
 cargo build --release --manifest-path "${REPO_ROOT}/viewer/Cargo.toml"
 
 # 3. Prepare clean bundle directory
 echo ""
-echo "[3/4] Assembling portable bundle in ${OUT_DIR}..."
+echo "[4/5] Assembling portable bundle in ${OUT_DIR}..."
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 
 NAVMESH_TARGET_DIR="$(find_cargo_target_dir "${REPO_ROOT}/navmesh/Cargo.toml")"
+RENDERER_TARGET_DIR="$(find_cargo_target_dir "${REPO_ROOT}/renderer/Cargo.toml")"
 VIEWER_TARGET_DIR="$(find_cargo_target_dir "${REPO_ROOT}/viewer/Cargo.toml")"
 
-# Copy Studio / viewer binaries (supports isle-map-studio, isle-map-viewer, or both)
+# Copy Studio / viewer binaries
 COPIED_VIEWER=0
 for bin_name in isle-map-studio isle-map-viewer; do
     for search_dir in "${VIEWER_TARGET_DIR}/release" "${REPO_ROOT}/target/release" "${REPO_ROOT}/viewer/target/release"; do
@@ -181,6 +164,22 @@ for bin_name in isle-map-studio isle-map-viewer; do
 done
 if [[ "${COPIED_VIEWER}" -eq 0 ]]; then
     echo "Error: could not locate built viewer binary (isle-map-studio or isle-map-viewer)." >&2
+    exit 1
+fi
+
+# Copy native Vulkan RT renderer binary
+COPIED_RENDERER=0
+for search_dir in "${RENDERER_TARGET_DIR}/release" "${REPO_ROOT}/target/release" "${REPO_ROOT}/renderer/target/release"; do
+    if [[ -x "${search_dir}/isle-map-render" ]]; then
+        cp -f "${search_dir}/isle-map-render" "${OUT_DIR}/isle-map-render"
+        chmod +x "${OUT_DIR}/isle-map-render"
+        echo "  + isle-map-render"
+        COPIED_RENDERER=1
+        break
+    fi
+done
+if [[ "${COPIED_RENDERER}" -eq 0 ]]; then
+    echo "Error: could not locate built renderer binary (isle-map-render)." >&2
     exit 1
 fi
 
@@ -200,30 +199,6 @@ if [[ "${COPIED_NAVMESH}" -eq 0 ]]; then
     exit 1
 fi
 
-# Copy Blender Cycles orthographic renderer scripts (excluding caches & large generated .blend outputs)
-if [[ -d "${REPO_ROOT}/blender_renderer" ]]; then
-    mkdir -p "${OUT_DIR}/blender_renderer"
-    (
-        cd "${REPO_ROOT}/blender_renderer"
-        find . -type f \
-            ! -path '*/__pycache__/*' \
-            ! -name '*.pyc' \
-            ! -name '*.pyo' \
-            ! \( -name '*.blend' ! -path './templates/*' \) \
-            ! -name '*.blend1' \
-            ! -name '*.blend2' \
-            ! -name '*.blend@' \
-            -print0
-    ) | while IFS= read -r -d '' rel_file; do
-        rel_clean="${rel_file#./}"
-        mkdir -p "${OUT_DIR}/blender_renderer/$(dirname "${rel_clean}")"
-        cp -f "${REPO_ROOT}/blender_renderer/${rel_clean}" "${OUT_DIR}/blender_renderer/${rel_clean}"
-    done
-    echo "  + blender_renderer/ scripts"
-else
-    echo "  ! Warning: blender_renderer/ directory not found; skipping Cycles scripts"
-fi
-
 # Copy config template and docs
 if [[ -f "${REPO_ROOT}/MapAES/keys_and_mappings.example.json" ]]; then
     mkdir -p "${OUT_DIR}/MapAES"
@@ -238,7 +213,7 @@ done
 
 # 4. Optional: build and bundle .NET IsleMapExtractor
 echo ""
-echo "[4/4] Building optional .NET extractor..."
+echo "[5/5] Building optional .NET extractor..."
 EXTRACTOR_BUNDLED=0
 if [[ "${SKIP_EXTRACTOR}" -eq 1 ]]; then
     echo "  - Skipped (--skip-extractor)"
@@ -264,7 +239,6 @@ else
     echo "  + extractor/ (IsleMapExtractor)"
 fi
 
-# Determine primary studio binary for summary
 PRIMARY_BIN="isle-map-viewer"
 if [[ -x "${OUT_DIR}/isle-map-studio" ]]; then
     PRIMARY_BIN="isle-map-studio"

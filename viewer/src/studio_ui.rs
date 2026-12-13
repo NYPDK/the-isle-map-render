@@ -1,4 +1,6 @@
-use crate::cycles_runner::{CyclesRenderConfig, GpuDeviceInfo, GridPreset, LightingPreset};
+use crate::render_runner::{
+    GpuDeviceInfo, GridPreset, LightingPreset, RenderConfig, RenderStyleMode,
+};
 use crate::discovery::DiscoveredTools;
 use crate::encode::OutputFormat;
 use crate::file_browser::{BrowseMode, BrowseTarget, FileBrowserModal};
@@ -17,7 +19,7 @@ pub const INSPECTOR_WIDTH: f32 = 372.0;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StudioTab {
     MapNav,
-    CyclesRender,
+    RtRender,
     ExtractExport,
     NavMeshStudio,
 }
@@ -26,7 +28,7 @@ impl StudioTab {
     pub fn label(self) -> &'static str {
         match self {
             StudioTab::MapNav => "Map & Nav",
-            StudioTab::CyclesRender => "Cycles Render",
+            StudioTab::RtRender => "RT Render",
             StudioTab::ExtractExport => "Extract",
             StudioTab::NavMeshStudio => "NavMesh",
         }
@@ -41,10 +43,10 @@ pub struct StudioUiActions {
     pub toggle_fullscreen: bool,
     pub take_snapshot: bool,
     pub probe_gpu_devices: bool,
-    pub start_cycles_render: bool,
-    pub stop_cycles_render: bool,
+    pub start_rt_render: bool,
+    pub stop_rt_render: bool,
     pub build_pyramid: bool,
-    pub open_in_blender: bool,
+    pub render_preview_png: bool,
     pub start_extractor: bool,
     pub stop_extractor: bool,
     pub start_navmesh_build: bool,
@@ -261,7 +263,7 @@ pub fn draw_top_bar(
                 );
 
                 if spectacle.active {
-                    status_pill(ui, "CYCLES LIVE", true);
+                    status_pill(ui, "RT LIVE", true);
                 }
 
                 // Right-aligned quick map tool toggles
@@ -332,11 +334,11 @@ pub fn draw_left_inspector(
     discovered_navmeshes: &[PathBuf],
     tools: &DiscoveredTools,
     nav: &mut NavOverlayState,
-    cycles_cfg: &mut CyclesRenderConfig,
+    render_cfg: &mut RenderConfig,
     gpu_devices: &[GpuDeviceInfo],
     gpu_probe_error: Option<&str>,
     probing_gpus: bool,
-    cycles_running: bool,
+    render_running: bool,
     spectacle: &mut LiveSpectacleState,
     extractor_cfg: &mut ExtractorUiConfig,
     extractor_runner: &ExtractorRunner,
@@ -367,7 +369,7 @@ pub fn draw_left_inspector(
             ui.horizontal(|ui| {
                 for tab in [
                     StudioTab::MapNav,
-                    StudioTab::CyclesRender,
+                    StudioTab::RtRender,
                     StudioTab::ExtractExport,
                     StudioTab::NavMeshStudio,
                 ] {
@@ -402,15 +404,15 @@ pub fn draw_left_inspector(
                         browser,
                         actions,
                     ),
-                    StudioTab::CyclesRender => draw_cycles_tab(
+                    StudioTab::RtRender => draw_render_tab(
                         ui,
                         tools,
                         discovered_scenes,
-                        cycles_cfg,
+                        render_cfg,
                         gpu_devices,
                         gpu_probe_error,
                         probing_gpus,
-                        cycles_running,
+                        render_running,
                         spectacle,
                         browser,
                         actions,
@@ -549,41 +551,43 @@ fn draw_map_nav_tab(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_cycles_tab(
+fn draw_render_tab(
     ui: &mut egui::Ui,
     tools: &DiscoveredTools,
     discovered_scenes: &[PathBuf],
-    cfg: &mut CyclesRenderConfig,
+    cfg: &mut RenderConfig,
     gpu_devices: &[GpuDeviceInfo],
     gpu_probe_error: Option<&str>,
     probing_gpus: bool,
-    cycles_running: bool,
+    render_running: bool,
     spectacle: &mut LiveSpectacleState,
     browser: &mut FileBrowserModal,
     actions: &mut StudioUiActions,
 ) {
-    // 1. Blender Executable & GPU Device card
-    section_card(ui, "Blender Cycles Engine", |ui| {
-        let blender_ok = cfg.blender_path.is_file() || tools.blender.is_some();
-        let script_ok = cfg.render_script.is_file();
+    // 1. Native Vulkan RT Renderer & GPU Device card
+    section_card(ui, "Native Vulkan RT Engine", |ui| {
+        let bin_ok = cfg.renderer_bin.is_file() || tools.renderer_bin.is_some();
+        let has_rt_gpu = gpu_devices.iter().any(|d| d.is_discrete && d.has_hw_rt);
         ui.horizontal(|ui| {
             status_pill(
                 ui,
-                if blender_ok { "Blender Ready" } else { "Blender Missing" },
-                blender_ok,
+                if bin_ok { "Renderer Ready" } else { "Renderer Missing" },
+                bin_ok,
             );
-            status_pill(
-                ui,
-                if script_ok { "Script Ready" } else { "Script Missing" },
-                script_ok,
-            );
+            if !gpu_devices.is_empty() {
+                status_pill(
+                    ui,
+                    if has_rt_gpu { "Hardware RT" } else { "Raster Fallback" },
+                    has_rt_gpu,
+                );
+            }
         });
         path_row(
             ui,
-            "Blender:",
-            &mut cfg.blender_path,
+            "Renderer:",
+            &mut cfg.renderer_bin,
             browser,
-            BrowseTarget::BlenderExe,
+            BrowseTarget::RendererBin,
             BrowseMode::File,
         );
 
@@ -594,7 +598,7 @@ fn draw_cycles_tab(
                     .iter()
                     .find(|d| d.recommended)
                     .map(|d| format!("Auto: {}", d.name))
-                    .unwrap_or_else(|| "Auto (Discrete GPU)".to_string())
+                    .unwrap_or_else(|| "Auto (Discrete RT GPU)".to_string())
             } else {
                 gpu_devices
                     .iter()
@@ -602,14 +606,14 @@ fn draw_cycles_tab(
                     .map(|d| d.display_label())
                     .unwrap_or_else(|| cfg.device_id.clone())
             };
-            egui::ComboBox::from_id_salt("cycles_gpu_combo")
+            egui::ComboBox::from_id_salt("rt_gpu_combo")
                 .width((ui.available_width() - 88.0).max(110.0))
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut cfg.device_id,
                         "auto".to_string(),
-                        "Auto (Discrete GPU Only)",
+                        "Auto (Discrete RT GPU Only)",
                     );
                     for d in gpu_devices {
                         let txt = if d.is_igpu {
@@ -627,19 +631,18 @@ fn draw_cycles_tab(
             let refresh_lbl = if probing_gpus { "Probing..." } else { "Refresh" };
             if ui
                 .add_enabled(!probing_gpus, egui::Button::new(refresh_lbl).small())
-                .on_hover_text("Query available Cycles GPUs (--list-devices)")
+                .on_hover_text("Query available Vulkan/DX12/Metal GPUs (--list-devices)")
                 .clicked()
             {
                 actions.probe_gpu_devices = true;
             }
         });
 
-        // Warn clearly if user explicitly picked an iGPU
         if let Some(sel) = gpu_devices.iter().find(|d| d.id == cfg.device_id) {
             if sel.is_igpu {
                 ui.label(
                     egui::RichText::new(
-                        "WARNING: Integrated GPU selected. Switch to a discrete GPU or Auto to avoid HIPRT hangs.",
+                        "WARNING: Integrated GPU selected. Renderer enforces discrete GPUs; switch to Auto or your discrete card.",
                     )
                     .small()
                     .color(egui::Color32::from_rgb(255, 188, 72)),
@@ -648,7 +651,7 @@ fn draw_cycles_tab(
         }
         if let Some(err) = gpu_probe_error {
             ui.label(
-                egui::RichText::new(format!("Device probe: {err}"))
+                egui::RichText::new(format!("GPU probe: {err}"))
                     .small()
                     .color(egui::Color32::from_rgb(252, 145, 130)),
             );
@@ -681,7 +684,7 @@ fn draw_cycles_tab(
             "Scene:",
             &mut cfg.scene_dir,
             browser,
-            BrowseTarget::CyclesSceneDir,
+            BrowseTarget::RenderSceneDir,
             BrowseMode::Directory,
         );
         path_row(
@@ -689,13 +692,13 @@ fn draw_cycles_tab(
             "Output:",
             &mut cfg.out_dir,
             browser,
-            BrowseTarget::CyclesOutDir,
+            BrowseTarget::RenderOutDir,
             BrowseMode::Directory,
         );
     });
 
-    // 3. Resolution & Sampling
-    section_card(ui, "Grid, Resolution & Samples", |ui| {
+    // 3. Resolution, Ray Tracing & Quality
+    section_card(ui, "Grid, Resolution & Ray Tracing", |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Grid:").small());
             egui::ComboBox::from_id_salt("grid_preset_combo")
@@ -731,15 +734,35 @@ fn draw_cycles_tab(
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Tile px:").small());
-            for sz in [512u32, 1024, 2048] {
+            for sz in [1024u32, 2048, 4096] {
                 ui.selectable_value(&mut cfg.tile_size, sz, format!("{sz}"));
             }
         });
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Samples:").small());
-            ui.add(egui::Slider::new(&mut cfg.samples, 16..=256).logarithmic(true));
+            ui.label(egui::RichText::new("Style:").small());
+            for st in [
+                RenderStyleMode::Realistic,
+                RenderStyleMode::Topographic,
+                RenderStyleMode::Unlit,
+            ] {
+                ui.selectable_value(&mut cfg.style_mode, st, st.label());
+            }
         });
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut cfg.use_rt, "Hardware RT (Shadows + GI + Water)");
+        });
+        if cfg.use_rt {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Sun Rays:").small());
+                ui.add(egui::Slider::new(&mut cfg.sun_samples, 4..=16));
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("GI Bounces:").small());
+                ui.add(egui::Slider::new(&mut cfg.gi_samples, 8..=32));
+            });
+        }
 
         let total_px = (cfg.grid as u64) * (cfg.tile_size as u64);
         let gp = (total_px as f64 * total_px as f64) / 1e9;
@@ -770,10 +793,11 @@ fn draw_cycles_tab(
                 {
                     cfg.lighting_preset = p;
                     if p != LightingPreset::Custom {
-                        let (e, a, x) = p.defaults();
+                        let (e, a, x, s) = p.defaults();
                         cfg.sun_elevation = e;
                         cfg.sun_azimuth = a;
                         cfg.exposure = x;
+                        cfg.saturation = s;
                     }
                 }
             }
@@ -781,7 +805,7 @@ fn draw_cycles_tab(
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Sun Elev:").small());
             if ui
-                .add(egui::Slider::new(&mut cfg.sun_elevation, 5.0..=85.0).suffix(" deg"))
+                .add(egui::Slider::new(&mut cfg.sun_elevation, 8.0..=85.0).suffix(" deg"))
                 .changed()
             {
                 cfg.lighting_preset = LightingPreset::Custom;
@@ -799,7 +823,16 @@ fn draw_cycles_tab(
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Exposure:").small());
             if ui
-                .add(egui::Slider::new(&mut cfg.exposure, -3.0..=2.0).suffix(" EV"))
+                .add(egui::Slider::new(&mut cfg.exposure, 0.80..=3.20).fixed_decimals(2))
+                .changed()
+            {
+                cfg.lighting_preset = LightingPreset::Custom;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Saturation:").small());
+            if ui
+                .add(egui::Slider::new(&mut cfg.saturation, 0.60..=1.50).fixed_decimals(2))
                 .changed()
             {
                 cfg.lighting_preset = LightingPreset::Custom;
@@ -808,10 +841,10 @@ fn draw_cycles_tab(
     });
 
     // 5. Output Format, Sub-Range & Streaming Options
-    section_card(ui, "Format, Sub-Range & Streaming", |ui| {
+    section_card(ui, "Format, Foliage & Live Streaming", |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Format:").small());
-            for fmt in [OutputFormat::Png, OutputFormat::Jxl] {
+            for fmt in [OutputFormat::Jxl, OutputFormat::Png] {
                 ui.selectable_value(&mut cfg.output_format, fmt, fmt.label());
             }
         });
@@ -854,16 +887,17 @@ fn draw_cycles_tab(
         });
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Macro-Block:").small());
-            for bs in [2u32, 4, 8] {
-                ui.selectable_value(&mut cfg.block_size, bs, format!("{bs}x{bs}"));
+            ui.checkbox(&mut cfg.grass, "UE5 Grass");
+            if cfg.grass {
+                ui.add(
+                    egui::Slider::new(&mut cfg.grass_density, 0.25..=1.50)
+                        .fixed_decimals(2)
+                        .suffix("x"),
+                );
             }
         });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut cfg.grass, "Grass Scatter");
             ui.checkbox(&mut cfg.resume, "Resume");
-        });
-        ui.horizontal(|ui| {
             ui.checkbox(&mut cfg.auto_build_pyramid, "Auto-Build Pyramid");
             ui.checkbox(&mut spectacle.follow_active_tile, "Follow Tile");
         });
@@ -872,12 +906,12 @@ fn draw_cycles_tab(
     // 6. Action Buttons
     ui.add_space(2.0);
     let btn_w = (ui.available_width() - 6.0).max(200.0);
-    if cycles_running {
+    if render_running {
         if ui
             .add_sized(
                 egui::vec2(btn_w, 34.0),
                 egui::Button::new(
-                    egui::RichText::new("STOP CYCLES RENDER")
+                    egui::RichText::new("STOP RT RENDER")
                         .strong()
                         .color(egui::Color32::WHITE),
                 )
@@ -885,13 +919,13 @@ fn draw_cycles_tab(
             )
             .clicked()
         {
-            actions.stop_cycles_render = true;
+            actions.stop_rt_render = true;
         }
     } else if ui
         .add_sized(
             egui::vec2(btn_w, 34.0),
             egui::Button::new(
-                egui::RichText::new("START CYCLES RENDER")
+                egui::RichText::new("START VULKAN RT RENDER")
                     .strong()
                     .color(egui::Color32::from_rgb(8, 16, 26)),
             )
@@ -899,7 +933,7 @@ fn draw_cycles_tab(
         )
         .clicked()
     {
-        actions.start_cycles_render = true;
+        actions.start_rt_render = true;
     }
 
     ui.add_space(5.0);
@@ -907,7 +941,7 @@ fn draw_cycles_tab(
         let half = ((btn_w - 6.0) * 0.5).max(80.0);
         if ui
             .add_enabled(
-                !spectacle.pyramid_busy && !cycles_running,
+                !spectacle.pyramid_busy && !render_running,
                 egui::Button::new(if spectacle.pyramid_busy {
                     "Building..."
                 } else {
@@ -921,14 +955,14 @@ fn draw_cycles_tab(
             actions.build_pyramid = true;
         }
         if ui
-            .add(
-                egui::Button::new("Open in Blender")
-                    .min_size(egui::vec2(half, 28.0)),
+            .add_enabled(
+                !render_running,
+                egui::Button::new("4K Preview PNG").min_size(egui::vec2(half, 28.0)),
             )
-            .on_hover_text("Generate/open gateway_ortho.blend in Blender GUI")
+            .on_hover_text("Render a fast whole-island 4096x4096 preview PNG and open it")
             .clicked()
         {
-            actions.open_in_blender = true;
+            actions.render_preview_png = true;
         }
     });
 }

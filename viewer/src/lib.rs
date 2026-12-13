@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-pub mod cycles_runner;
 pub mod discovery;
 pub mod encode;
 pub mod file_browser;
@@ -8,6 +7,7 @@ pub mod live_spectacle;
 pub mod map_source;
 pub mod nav_overlay;
 pub mod pyramid_builder;
+pub mod render_runner;
 pub mod studio_ui;
 pub mod tile_cache;
 pub mod tools_runner;
@@ -16,7 +16,6 @@ use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use clap::Parser;
 use crossbeam_channel::{Receiver, unbounded};
-use cycles_runner::{CyclesMsg, CyclesRenderConfig, CyclesRunner, GpuDeviceInfo, open_project_in_blender};
 use discovery::{DiscoveredTools, scan_map_sources, scan_navmesh_files, scan_scene_dirs};
 use encode::save_png_rgb8;
 use file_browser::{BrowseTarget, FileBrowserModal};
@@ -28,6 +27,7 @@ use nav_overlay::{NavOverlayState, RoutePickSlot, area_label};
 use pyramid_builder::{
     PyramidBuildConfig, PyramidProgress, build_pyramid_and_overview, max_zoom_for_grid,
 };
+use render_runner::{GpuDeviceInfo, RenderConfig, RenderMsg, RenderRunner};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,7 +50,7 @@ const MAX_DRAW_SLOTS: usize = 512;
 #[derive(Parser, Debug)]
 #[command(
     name = "isle-map-studio",
-    about = "The Isle Map Studio: Native GPU Tile Viewer, Live Cycles Orthographic Renderer, Extractor, and NavMesh Studio"
+    about = "The Isle Map Studio: Native GPU Tile Viewer, Live Vulkan RT Renderer, Extractor, and NavMesh Studio"
 )]
 pub struct Cli {
     /// Path to pyramid directory, flat tile directory, or PNG/JXL map image (auto-detects if omitted)
@@ -68,7 +68,7 @@ pub struct Cli {
     #[arg(long)]
     pub navmesh: Option<PathBuf>,
 
-    /// Start with a specific Studio workspace tab (map, cycles, extract, navmesh)
+    /// Start with a specific Studio workspace tab (map, render, extract, navmesh)
     #[arg(long)]
     pub tab: Option<String>,
 
@@ -305,9 +305,9 @@ struct StudioApp {
     nav: NavOverlayState,
     file_browser: FileBrowserModal,
 
-    // Cycles Render + Live Tile Spectacle + Pyramid Builder
-    cycles_cfg: CyclesRenderConfig,
-    cycles_runner: CyclesRunner,
+    // Native Vulkan RT Render + Live Tile Spectacle + Pyramid Builder
+    render_cfg: RenderConfig,
+    render_runner: RenderRunner,
     gpu_devices: Vec<GpuDeviceInfo>,
     gpu_probe_error: Option<String>,
     spectacle: LiveSpectacleState,
@@ -348,12 +348,7 @@ impl StudioApp {
         let discovered_scenes = scan_scene_dirs(&tools.repo_root);
         let discovered_navmeshes = scan_navmesh_files(&tools.repo_root);
 
-        let cycles_cfg = CyclesRenderConfig::new(
-            &tools.repo_root,
-            tools.blender.clone(),
-            tools.render_script.clone(),
-            tools.build_project_script.clone(),
-        );
+        let render_cfg = RenderConfig::new(&tools.repo_root, tools.renderer_bin.clone());
         let extractor_cfg = ExtractorUiConfig::new(&tools);
         let nav_studio_cfg = NavStudioConfig::new(&tools.repo_root);
         let map_path_input = source.root.to_string_lossy().to_string();
@@ -385,8 +380,8 @@ impl StudioApp {
             ruler_b: None,
             nav: NavOverlayState::new(resolved_nav),
             file_browser,
-            cycles_cfg,
-            cycles_runner: CyclesRunner::new(),
+            render_cfg,
+            render_runner: RenderRunner::new(),
             gpu_devices: Vec::new(),
             gpu_probe_error: None,
             spectacle: LiveSpectacleState::new(),
@@ -498,9 +493,9 @@ impl StudioApp {
             config.height,
         );
 
-        // Kick off non-blocking GPU device probe if Blender + render_tiles.py are available
-        if self.cycles_cfg.render_script.is_file() && self.tools.blender.is_some() {
-            self.cycles_runner.probe_devices(&self.cycles_cfg);
+        // Kick off non-blocking GPU device probe if isle-map-render binary is available
+        if self.render_cfg.renderer_bin.is_file() {
+            self.render_runner.probe_devices(&self.render_cfg);
         }
 
         self.gpu = Some(GpuState {
@@ -559,8 +554,8 @@ impl StudioApp {
         }
     }
 
-    fn start_cycles_render(&mut self) {
-        let (wmin, wmax, map_name) = read_scene_world_bounds(&self.cycles_cfg.scene_dir)
+    fn start_rt_render(&mut self) {
+        let (wmin, wmax, map_name) = read_scene_world_bounds(&self.render_cfg.scene_dir)
             .unwrap_or(([-609_600.0, -609_600.0], [609_600.0, 609_600.0], "Gateway".to_string()));
         let clean_name = map_name
             .rsplit(['/', '\\'])
@@ -568,30 +563,30 @@ impl StudioApp {
             .unwrap_or("Gateway")
             .trim_end_matches(".umap")
             .to_string();
-        let grid = self.cycles_cfg.grid.max(1);
-        let tile_size = self.cycles_cfg.tile_size.max(64);
+        let grid = self.render_cfg.grid.max(1);
+        let tile_size = self.render_cfg.tile_size.max(512);
         let max_zoom = max_zoom_for_grid(grid);
-        let subrange = parse_tile_range_str(&self.cycles_cfg.tile_range, grid);
+        let subrange = parse_tile_range_str(&self.render_cfg.tile_range, grid);
         let total_tiles = if let Some((x0, y0, x1, y1)) = subrange {
             (x1 - x0 + 1) * (y1 - y0 + 1)
         } else {
             grid * grid
         };
-        let gpu_label = if self.cycles_cfg.device_id == "auto" {
+        let gpu_label = if self.render_cfg.device_id == "auto" {
             self.gpu_devices
                 .iter()
                 .find(|d| d.recommended)
                 .map(|d| format!("{} ({})", d.name, d.backend))
-                .unwrap_or_else(|| "Auto Discrete GPU".to_string())
+                .unwrap_or_else(|| "Auto Discrete RT GPU".to_string())
         } else {
             self.gpu_devices
                 .iter()
-                .find(|d| d.id == self.cycles_cfg.device_id)
+                .find(|d| d.id == self.render_cfg.device_id)
                 .map(|d| format!("{} ({})", d.name, d.backend))
-                .unwrap_or_else(|| self.cycles_cfg.device_id.clone())
+                .unwrap_or_else(|| self.render_cfg.device_id.clone())
         };
 
-        if let Err(e) = self.cycles_runner.start_render(&self.cycles_cfg) {
+        if let Err(e) = self.render_runner.start_render(&self.render_cfg) {
             self.set_toast(format!("Render failed to start: {e}"));
             self.spectacle.push_log(format!("[ERROR] {e:#}"));
             self.spectacle.last_error = Some(format!("{e}"));
@@ -601,17 +596,17 @@ impl StudioApp {
 
         // Attach the GPU canvas live to the render output directory!
         let live_src = MapSource::blueprint_live(
-            self.cycles_cfg.out_dir.clone(),
-            format!("{clean_name} (Live Cycles)"),
+            self.render_cfg.out_dir.clone(),
+            format!("{clean_name} (Live RT)"),
             grid,
             tile_size,
-            self.cycles_cfg.output_format.ext(),
+            self.render_cfg.output_format.ext(),
             wmin,
             wmax,
         );
         self.switch_map_source(live_src, subrange.is_none());
         self.spectacle.begin_session(
-            self.cycles_cfg.out_dir.clone(),
+            self.render_cfg.out_dir.clone(),
             grid,
             tile_size,
             max_zoom,
@@ -632,7 +627,23 @@ impl StudioApp {
                 gpu.config.height,
             );
         }
-        self.set_toast("Live Cycles tile render started!");
+        self.set_toast("Live Vulkan RT tile render started!");
+    }
+
+    fn start_preview_render(&mut self, dim: u32) {
+        if let Err(e) = self.render_runner.start_preview(&self.render_cfg, dim) {
+            self.set_toast(format!("Preview failed to start: {e}"));
+            self.spectacle.push_log(format!("[ERROR] {e:#}"));
+            self.spectacle.visible_pill = true;
+            return;
+        }
+        self.spectacle.visible_pill = true;
+        self.spectacle.active = true;
+        self.spectacle.phase = format!("Rendering {dim}x{dim} Preview...");
+        self.spectacle.push_log(format!(
+            "[RT] Rendering {dim}x{dim} whole-map preview PNG..."
+        ));
+        self.set_toast(format!("Rendering {dim}x{dim} preview PNG..."));
     }
 
     fn start_pyramid_build(&mut self, out_dir: PathBuf) {
@@ -648,17 +659,17 @@ impl StudioApp {
             out_dir.display()
         ));
 
-        let (wmin, wmax, map_path) = read_scene_world_bounds(&self.cycles_cfg.scene_dir)
+        let (wmin, wmax, map_path) = read_scene_world_bounds(&self.render_cfg.scene_dir)
             .unwrap_or((self.source.world_min, self.source.world_max, self.source.map_name.clone()));
 
         let cfg = PyramidBuildConfig {
             out_dir,
-            encode_opts: self.cycles_cfg.encode_options(),
-            transcode_leaves: true,
+            encode_opts: self.render_cfg.encode_options(),
+            transcode_leaves: false,
             overwrite_upper: true,
-            skip_empty_parents: !self.cycles_cfg.tile_range.trim().is_empty(),
-            fallback_grid: self.cycles_cfg.grid.max(1),
-            fallback_tile_size: self.cycles_cfg.tile_size.max(64),
+            skip_empty_parents: !self.render_cfg.tile_range.trim().is_empty(),
+            fallback_grid: self.render_cfg.grid.max(1),
+            fallback_tile_size: self.render_cfg.tile_size.max(64),
             fallback_world_min: wmin,
             fallback_world_max: wmax,
             fallback_map_path: map_path,
@@ -688,7 +699,7 @@ impl StudioApp {
         let mut changed = false;
 
         // 1. Poll GPU device probe
-        if let Some(res) = self.cycles_runner.poll_probe() {
+        if let Some(res) = self.render_runner.poll_probe() {
             changed = true;
             match res {
                 Ok(devs) => {
@@ -697,7 +708,7 @@ impl StudioApp {
                         self.spectacle.active_gpu = format!("{} ({})", rec.name, rec.backend);
                     }
                     self.gpu_devices = devs;
-                    self.set_toast(format!("Detected {} Cycles device(s)", self.gpu_devices.len()));
+                    self.set_toast(format!("Detected {} GPU adapter(s)", self.gpu_devices.len()));
                 }
                 Err(e) => {
                     self.gpu_probe_error = Some(e);
@@ -705,13 +716,14 @@ impl StudioApp {
             }
         }
 
-        // 2. Poll live Cycles events & JXL transcoder completions
-        let msgs = self.cycles_runner.drain_messages();
-        let mut trigger_auto_pyramid = false;
+        // 2. Poll live Vulkan RT renderer events & preview completions
+        let msgs = self.render_runner.drain_messages();
+        let mut reload_completed_pyramid = false;
+        let mut open_preview_path: Option<PathBuf> = None;
         for msg in msgs {
             changed = true;
             match msg {
-                CyclesMsg::Event(ev) => {
+                RenderMsg::Event(ev) => {
                     let act = self.spectacle.apply_event(&ev, now);
                     match act {
                         LiveSpectacleAction::ReloadTile {
@@ -754,47 +766,43 @@ impl StudioApp {
                                 );
                             }
                         }
-                        LiveSpectacleAction::RenderFinished { .. } => {
-                            // Wait for ProcessExited (after stdout + background JXL workers join)
-                            // before starting the native pyramid builder so zero race can occur!
-                        }
+                        LiveSpectacleAction::RenderFinished { .. } => {}
                         LiveSpectacleAction::None => {}
                     }
                 }
-                CyclesMsg::LogLine(line) => {
+                RenderMsg::LogLine(line) => {
                     self.spectacle.push_log(line);
                 }
-                CyclesMsg::JxlEncoded {
-                    tx,
-                    ty,
-                    zoom,
-                    jxl_path,
-                } => {
-                    if let Some(gpu) = self.gpu.as_mut() {
-                        gpu.cache.invalidate_and_reload(
-                            TileKey {
-                                z: zoom,
-                                x: tx,
-                                y: ty,
-                            },
-                            Some(jxl_path),
-                        );
-                    }
+                RenderMsg::PreviewReady(path) => {
+                    open_preview_path = Some(path);
                 }
-                CyclesMsg::ProcessExited {
+                RenderMsg::ProcessExited {
                     success,
                     code,
                     cancelled,
                 } => {
                     self.spectacle.mark_exited(success, cancelled, code, now);
-                    if success && !cancelled && self.cycles_cfg.auto_build_pyramid {
-                        trigger_auto_pyramid = true;
+                    if success && !cancelled && open_preview_path.is_none() {
+                        reload_completed_pyramid = true;
                     }
                 }
             }
         }
-        if trigger_auto_pyramid && !self.spectacle.pyramid_busy {
-            self.start_pyramid_build(self.cycles_cfg.out_dir.clone());
+        if let Some(prev_path) = open_preview_path {
+            self.spectacle.push_log(format!(
+                "[RT] Preview written: {}",
+                prev_path.display()
+            ));
+            if let Ok(opened) = MapSource::open(&prev_path) {
+                self.switch_map_source(opened, true);
+                self.set_toast(format!("Loaded preview {}", prev_path.display()));
+            }
+        } else if reload_completed_pyramid {
+            if let Ok(opened) = MapSource::open(&self.render_cfg.out_dir) {
+                self.switch_map_source(opened, false);
+            }
+            self.discovered_maps = scan_map_sources(&self.tools.repo_root);
+            self.set_toast("Vulkan RT render finished!");
         }
 
         // 3. Poll native Rust pyramid builder
@@ -857,13 +865,12 @@ impl StudioApp {
                     Err(e) => self.set_toast(format!("Open failed: {e}")),
                 }
             }
-            BrowseTarget::BlenderExe => {
-                self.cycles_cfg.blender_path = path;
-                self.cycles_runner.probe_devices(&self.cycles_cfg);
+            BrowseTarget::RendererBin => {
+                self.render_cfg.renderer_bin = path;
+                self.render_runner.probe_devices(&self.render_cfg);
             }
-            BrowseTarget::CyclesSceneDir => self.cycles_cfg.scene_dir = path,
-            BrowseTarget::CyclesOutDir => self.cycles_cfg.out_dir = path,
-            BrowseTarget::CyclesBlendFile => self.cycles_cfg.save_blend = Some(path),
+            BrowseTarget::RenderSceneDir => self.render_cfg.scene_dir = path,
+            BrowseTarget::RenderOutDir => self.render_cfg.out_dir = path,
             BrowseTarget::DotnetExe => self.extractor_cfg.dotnet_path = path,
             BrowseTarget::ExtractorConfig => self.extractor_cfg.config_path = path,
             BrowseTarget::ExtractorInputDir => self.extractor_cfg.input_dir = path,
@@ -1120,7 +1127,7 @@ impl StudioApp {
                     win_h as f64,
                     scale_factor as f64,
                     now,
-                    self.cycles_cfg.grid,
+                    self.render_cfg.grid,
                 );
             }
 
@@ -1197,11 +1204,11 @@ impl StudioApp {
                     &self.discovered_navmeshes,
                     &self.tools,
                     &mut self.nav,
-                    &mut self.cycles_cfg,
+                    &mut self.render_cfg,
                     &self.gpu_devices,
                     self.gpu_probe_error.as_deref(),
-                    self.cycles_runner.probing,
-                    self.cycles_runner.running,
+                    self.render_runner.probing,
+                    self.render_runner.running,
                     &mut self.spectacle,
                     &mut self.extractor_cfg,
                     &self.extractor_runner,
@@ -1505,7 +1512,12 @@ impl StudioApp {
             self.set_toast("Reloaded tile index");
         }
         if ui_actions.refresh_discovery {
-            self.tools.refresh_scripts();
+            self.tools.refresh_tools();
+            if !self.render_cfg.renderer_bin.is_file() {
+                if let Some(bin) = &self.tools.renderer_bin {
+                    self.render_cfg.renderer_bin = bin.clone();
+                }
+            }
             self.discovered_maps = scan_map_sources(&self.tools.repo_root);
             self.discovered_scenes = scan_scene_dirs(&self.tools.repo_root);
             self.discovered_navmeshes = scan_navmesh_files(&self.tools.repo_root);
@@ -1522,15 +1534,15 @@ impl StudioApp {
             }
         }
         if ui_actions.probe_gpu_devices {
-            self.cycles_runner.probe_devices(&self.cycles_cfg);
+            self.render_runner.probe_devices(&self.render_cfg);
         }
-        if ui_actions.start_cycles_render {
-            self.start_cycles_render();
+        if ui_actions.start_rt_render {
+            self.start_rt_render();
         }
-        if ui_actions.stop_cycles_render || pill_actions.stop_render {
-            self.cycles_runner.stop();
+        if ui_actions.stop_rt_render || pill_actions.stop_render {
+            self.render_runner.stop();
             self.spectacle.mark_exited(false, true, None, Instant::now());
-            self.set_toast("Stopped Cycles render");
+            self.set_toast("Stopped Vulkan RT render");
         }
         if pill_actions.dismiss_pill {
             self.spectacle.visible_pill = false;
@@ -1551,13 +1563,10 @@ impl StudioApp {
             }
         }
         if ui_actions.build_pyramid {
-            self.start_pyramid_build(self.cycles_cfg.out_dir.clone());
+            self.start_pyramid_build(self.render_cfg.out_dir.clone());
         }
-        if ui_actions.open_in_blender {
-            match open_project_in_blender(&self.cycles_cfg) {
-                Ok(bp) => self.set_toast(format!("Opening {} in Blender...", bp.display())),
-                Err(e) => self.set_toast(format!("Open in Blender failed: {e}")),
-            }
+        if ui_actions.render_preview_png {
+            self.start_preview_render(4096);
         }
         if ui_actions.start_extractor {
             if let Err(e) = self.extractor_runner.start(&self.extractor_cfg, &self.tools) {
@@ -1592,7 +1601,7 @@ impl StudioApp {
                 || jobs_changed
                 || self.nav.is_busy()
                 || self.spectacle.is_animating(now)
-                || self.cycles_runner.probing
+                || self.render_runner.probing
                 || self.extractor_runner.running
                 || self.nav_studio_runner.busy
             {
@@ -1628,7 +1637,7 @@ impl ApplicationHandler for StudioApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.cycles_runner.stop();
+                self.render_runner.stop();
                 self.extractor_runner.stop();
                 event_loop.exit();
             }
@@ -1757,11 +1766,11 @@ impl ApplicationHandler for StudioApp {
                                     &self.source,
                                     a,
                                     b,
-                                    self.cycles_cfg.grid,
+                                    self.render_cfg.grid,
                                 );
                                 self.spectacle.selected_subrange = Some((x0, y0, x1, y1));
                                 self.spectacle.picking_subrange = false;
-                                self.cycles_cfg.tile_range = format!("{x0},{y0}..{x1},{y1}");
+                                self.render_cfg.tile_range = format!("{x0},{y0}..{x1},{y1}");
                                 let count = (x1 - x0 + 1) * (y1 - y0 + 1);
                                 self.status_toast = Some((
                                     format!("Selected tile region {x0},{y0}..{x1},{y1} ({count} tiles)"),
@@ -1843,7 +1852,7 @@ impl ApplicationHandler for StudioApp {
                                 self.ruler_mode = false;
                             } else if self.nav.has_route_or_pins() {
                                 self.nav.clear_route();
-                            } else if self.cycles_runner.running || self.extractor_runner.running {
+                            } else if self.render_runner.running || self.extractor_runner.running {
                                 self.status_toast = Some((
                                     "Background job running: click Stop or close window to exit."
                                         .into(),
@@ -1923,7 +1932,7 @@ impl ApplicationHandler for StudioApp {
                 || !self.keys_held.is_empty()
                 || self.nav.is_busy()
                 || self.spectacle.is_animating(Instant::now())
-                || self.cycles_runner.probing
+                || self.render_runner.probing
                 || self.extractor_runner.running
                 || self.nav_studio_runner.busy
             {
@@ -2264,7 +2273,7 @@ fn collect_tile_draw_cmds(
         }
     }
 
-    // During live Cycles renders, also project any freshly rendered leaf tiles immediately onto the
+    // During live RT renders, also project any freshly rendered leaf tiles immediately onto the
     // canvas even when zoomed out (before upper mip levels z0..z{max-1} have been built)!
     let mut live_leaves: Vec<(TileKey, f32)> = Vec::new();
     if (spectacle.active || source.is_live_blueprint)
@@ -2662,34 +2671,31 @@ pub fn render_smoke_screenshots(
         }
     }
 
-    let mut cycles_cfg = CyclesRenderConfig::new(
-        &tools.repo_root,
-        tools.blender.clone(),
-        tools.render_script.clone(),
-        tools.build_project_script.clone(),
-    );
-    cycles_cfg.grid = source.grid;
-    cycles_cfg.tile_size = source.tile_size;
-    cycles_cfg.grid_preset = if source.grid == 75 {
-        cycles_runner::GridPreset::Ultra75
+    let mut render_cfg = RenderConfig::new(&tools.repo_root, tools.renderer_bin.clone());
+    render_cfg.grid = source.grid;
+    render_cfg.tile_size = source.tile_size;
+    render_cfg.grid_preset = if source.grid == 75 {
+        render_runner::GridPreset::Ultra75
     } else {
-        cycles_runner::GridPreset::Medium16
+        render_runner::GridPreset::Medium16
     };
     let gpu_devices = vec![
         GpuDeviceInfo {
-            id: "HIP:0".into(),
+            id: "Vulkan:1002:7550:AMD Radeon RX 9070 XT".into(),
             name: "AMD Radeon RX 9070 XT".into(),
-            backend: "HIP".into(),
+            backend: "Vulkan".into(),
             is_discrete: true,
             is_igpu: false,
+            has_hw_rt: true,
             recommended: true,
         },
         GpuDeviceInfo {
-            id: "HIP:1".into(),
+            id: "Vulkan:1002:164e:AMD Ryzen 7 7800X3D Radeon Graphics".into(),
             name: "AMD Ryzen 7 7800X3D Radeon Graphics".into(),
-            backend: "HIP".into(),
+            backend: "Vulkan".into(),
             is_discrete: false,
             is_igpu: true,
+            has_hw_rt: true,
             recommended: false,
         },
     ];
@@ -2816,7 +2822,7 @@ pub fn render_smoke_screenshots(
                         win_h as f64,
                         1.0,
                         now,
-                        cycles_cfg.grid,
+                        render_cfg.grid,
                     );
                 }
                 if nav_ref.has_route_or_pins() {
@@ -2863,7 +2869,7 @@ pub fn render_smoke_screenshots(
                     &discovered_navmeshes,
                     tools,
                     nav_ref,
-                    &mut cycles_cfg,
+                    &mut render_cfg,
                     &gpu_devices,
                     None,
                     false,
@@ -3061,7 +3067,7 @@ pub fn render_smoke_screenshots(
         Ok(out_file)
     };
 
-    // Shot 1: Cycles Render + Live Tile Rendering Spectacle zoomed around Dome macro-block!
+    // Shot 1: RT Render + Live Tile Rendering Spectacle zoomed around Dome macro-block!
     let mut spec = LiveSpectacleState::new();
     spec.seed_demo_spectacle(
         &source.root,
@@ -3087,7 +3093,7 @@ pub fn render_smoke_screenshots(
     let saved_goal = nav.goal_world.take();
     saved.push(render_shot(
         "studio_live_spectacle.png",
-        StudioTab::CyclesRender,
+        StudioTab::RtRender,
         &cam_dome,
         &mut spec,
         &mut nav,
@@ -3144,7 +3150,6 @@ pub fn run_cli() -> Result<()> {
             .with_context(|| format!("Failed to open map source at {}", p.display()))?
     } else {
         let default_candidates = [
-            tools.repo_root.join("output").join("gateway_cycles"),
             tools.repo_root.join("output").join("gateway_z7"),
             PathBuf::from("output").join("gateway_z7"),
         ];
@@ -3156,16 +3161,16 @@ pub fn run_cli() -> Result<()> {
                     .into_iter()
                     .find_map(|p| MapSource::open(&p).ok())
             })
-            .unwrap_or_else(|| MapSource::empty_gateway(tools.repo_root.join("output").join("gateway_cycles")))
+            .unwrap_or_else(|| MapSource::empty_gateway(tools.repo_root.join("output").join("gateway_z7")))
     };
 
     let initial_tab = match cli.tab.as_deref() {
-        Some("cycles") => StudioTab::CyclesRender,
+        Some("render") | Some("rt") => StudioTab::RtRender,
         Some("extract") => StudioTab::ExtractExport,
         Some("navmesh") => StudioTab::NavMeshStudio,
         _ => {
             if source.is_live_blueprint {
-                StudioTab::CyclesRender
+                StudioTab::RtRender
             } else {
                 StudioTab::MapNav
             }
@@ -3211,117 +3216,119 @@ pub fn run_cli() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cycles_runner::{CyclesEvent, parse_devices_array, parse_event_line};
     use crate::discovery::is_likely_igpu;
     use crate::encode::{
         EncodeOptions, OutputFormat, blit_downsample_2x2_quadrant, load_tile_rgb8, save_rgb8,
         save_rgb8_atomic,
     };
     use crate::pyramid_builder::{PyramidBuildConfig, build_pyramid_and_overview, pyramid_tile_path};
+    use crate::render_runner::{RenderEvent, parse_devices_array, parse_event_line};
 
     #[test]
-    fn parses_all_cycles_jsonl_events_and_devices() {
-        let dev_line = r#"@@ISLE_EVENT@@ {"event":"devices","devices":[{"id":"HIP:0","name":"AMD Radeon RX 9070 XT","backend":"HIP","is_discrete":true,"is_integrated":false,"recommended":true},{"id":"HIP:1","name":"Custom Integrated Device","backend":"HIP","is_discrete":false,"is_integrated":true}]}"#;
+    fn parses_all_rt_jsonl_events_and_devices() {
+        let dev_line = r#"@@ISLE_EVENT@@ {"event":"devices","devices":[{"id":"Vulkan:1002:7550:RX9070XT","name":"AMD Radeon RX 9070 XT","backend":"Vulkan","is_discrete":true,"is_igpu":false,"has_hw_rt":true,"recommended":true},{"id":"Vulkan:1002:164e:iGPU","name":"AMD Ryzen 7 7800X3D","backend":"Vulkan","is_discrete":false,"is_igpu":true,"has_hw_rt":true}]}"#;
         match parse_event_line(dev_line).expect("devices event") {
-            CyclesEvent::Devices { devices } => {
+            RenderEvent::Devices { devices } => {
                 assert_eq!(devices.len(), 2);
-                assert!(devices[0].is_discrete && !devices[0].is_igpu && devices[0].recommended);
-                assert!(devices[1].is_igpu, "is_integrated=true must map to is_igpu");
+                assert!(
+                    devices[0].is_discrete
+                        && !devices[0].is_igpu
+                        && devices[0].has_hw_rt
+                        && devices[0].recommended
+                );
+                assert!(devices[1].is_igpu);
             }
             other => panic!("unexpected: {other:?}"),
         }
 
-        // Verify LightingPreset defaults match blender_renderer/presets.json exactly
-        assert_eq!(cycles_runner::LightingPreset::Reference.defaults(), (47.0, 225.0, -1.22));
-        assert_eq!(cycles_runner::LightingPreset::GoldenHour.defaults(), (19.0, 240.0, -0.58));
-        assert_eq!(cycles_runner::LightingPreset::Dramatic.defaults(), (28.0, 215.0, -1.00));
-        assert_eq!(cycles_runner::LightingPreset::Overcast.defaults(), (56.0, 225.0, -0.88));
+        // Verify LightingPreset defaults match renderer/src/main.rs exactly
+        assert_eq!(render_runner::LightingPreset::Reference.defaults(), (47.0, 225.0, 1.82, 1.06));
+        assert_eq!(render_runner::LightingPreset::GoldenHour.defaults(), (19.0, 240.0, 2.08, 1.12));
+        assert_eq!(render_runner::LightingPreset::Dramatic.defaults(), (28.0, 215.0, 1.94, 1.08));
+        assert_eq!(render_runner::LightingPreset::Overcast.defaults(), (56.0, 225.0, 1.98, 0.96));
 
-        // Plain JSON array fallback for --list-devices
-        let raw_arr = r#"[{"id":"OPTIX:0","name":"NVIDIA GeForce RTX 4090","type":"OPTIX","use":true}]"#;
+        let raw_arr = r#"[{"id":"Vulkan:0","name":"NVIDIA GeForce RTX 4090","backend":"Vulkan","is_discrete":true,"has_hw_rt":true,"recommended":true}]"#;
         let devs = parse_devices_array(raw_arr).expect("plain array parse");
         assert_eq!(devs.len(), 1);
-        assert_eq!(devs[0].backend, "OPTIX");
-        assert!(devs[0].is_discrete && devs[0].recommended);
+        assert_eq!(devs[0].backend, "Vulkan");
+        assert!(devs[0].is_discrete && devs[0].has_hw_rt && devs[0].recommended);
 
-        let init_line = r#"@@ISLE_EVENT@@ {"event":"init","grid":16,"tile_size":1024,"max_zoom":4,"total":256,"device_name":"AMD Radeon RX 9070 XT (HIP)"}"#;
+        let init_line = r#"@@ISLE_EVENT@@ {"event":"init","grid":75,"tile_size":2048,"max_zoom":7,"total_tiles":5625,"device_name":"AMD Radeon RX 9070 XT (Vulkan)"}"#;
         assert!(matches!(
             parse_event_line(init_line),
-            Some(CyclesEvent::Init {
-                grid: Some(16),
-                tile_size: Some(1024),
-                max_zoom: Some(4),
-                total_tiles: Some(256),
+            Some(RenderEvent::Init {
+                grid: Some(75),
+                tile_size: Some(2048),
+                max_zoom: Some(7),
+                total_tiles: Some(5625),
                 ..
             })
         ));
 
-        let blk_line = r#"@@ISLE_EVENT@@ {"event":"block_loading","bx":2,"by":3,"block_size":4,"x0":8,"y0":12,"x1":11,"y1":15}"#;
+        let blk_line = r#"@@ISLE_EVENT@@ {"event":"block_loading","bx":2,"by":3,"block_size":8,"tx0":16,"ty0":24,"tx1":23,"ty1":31}"#;
         assert!(matches!(
             parse_event_line(blk_line),
-            Some(CyclesEvent::BlockLoading {
-                x0: 8,
-                y0: 12,
-                x1: 11,
-                y1: 15,
+            Some(RenderEvent::BlockLoading {
+                x0: 16,
+                y0: 24,
+                x1: 23,
+                y1: 31,
                 ..
             })
         ));
 
-        let start_line = r#"@@ISLE_EVENT@@ {"event":"tile_start","tx":10,"ty":13,"zoom":4}"#;
+        let start_line = r#"@@ISLE_EVENT@@ {"event":"tile_start","tx":10,"ty":13,"zoom":7}"#;
         assert_eq!(
             parse_event_line(start_line),
-            Some(CyclesEvent::TileStart {
+            Some(RenderEvent::TileStart {
                 tx: 10,
                 ty: 13,
-                zoom: 4
+                zoom: 7
             })
         );
 
-        let done_line = r#"@@ISLE_EVENT@@ {"event":"tile_done","tx":10,"ty":13,"zoom":4,"path":"tiles/z4/013/010.png","elapsed_s":2.45,"completed":42,"total":256,"skipped":false}"#;
+        let done_line = r#"@@ISLE_EVENT@@ {"event":"tile_done","tx":10,"ty":13,"zoom":7,"path":"tiles/z7/013/010.jxl","secs":0.42,"bytes":451234}"#;
         match parse_event_line(done_line).expect("tile_done") {
-            CyclesEvent::TileDone {
+            RenderEvent::TileDone {
                 tx,
                 ty,
                 zoom,
                 path,
                 elapsed_s,
-                completed,
-                total,
                 skipped,
+                ..
             } => {
-                assert_eq!((tx, ty, zoom, completed, total), (10, 13, 4, 42, 256));
-                assert_eq!(path, "tiles/z4/013/010.png");
-                assert!((elapsed_s - 2.45).abs() < 1e-3);
+                assert_eq!((tx, ty, zoom), (10, 13, 7));
+                assert_eq!(path, "tiles/z7/013/010.jxl");
+                assert!((elapsed_s - 0.42).abs() < 1e-3);
                 assert!(!skipped);
             }
             other => panic!("unexpected: {other:?}"),
         }
 
-        let skip_line = r#"@@ISLE_EVENT@@ {"event":"tile_skipped","tx":11,"ty":13,"zoom":4,"completed":43,"total":256}"#;
+        let skip_line = r#"@@ISLE_EVENT@@ {"event":"tile_skipped","tx":11,"ty":13,"zoom":7,"path":"tiles/z7/013/011.jxl"}"#;
         assert!(matches!(
             parse_event_line(skip_line),
-            Some(CyclesEvent::TileSkipped { tx: 11, ty: 13, .. })
+            Some(RenderEvent::TileSkipped { tx: 11, ty: 13, .. })
         ));
 
         let err_line = r#"@@ISLE_EVENT@@ {"event":"error","message":"Out of VRAM","fatal":true}"#;
         assert!(matches!(
             parse_event_line(err_line),
-            Some(CyclesEvent::Error { fatal: true, .. })
+            Some(RenderEvent::Error { fatal: true, .. })
         ));
 
-        let fin_line = r#"@@ISLE_EVENT@@ {"event":"finished","completed":256,"skipped":12,"total":256,"elapsed_s":612.5}"#;
+        let fin_line = r#"@@ISLE_EVENT@@ {"event":"finished","rendered":256,"skipped":12,"elapsed_s":112.5}"#;
         assert!(matches!(
             parse_event_line(fin_line),
-            Some(CyclesEvent::Finished {
+            Some(RenderEvent::Finished {
                 completed: 256,
                 skipped: 12,
-                total: 256,
                 ..
             })
         ));
 
-        assert!(parse_event_line("Regular Blender log line without prefix").is_none());
+        assert!(parse_event_line("Regular renderer log line without prefix").is_none());
     }
 
     #[test]
@@ -3329,21 +3336,21 @@ mod tests {
         let mut st = LiveSpectacleState::new();
         let now = Instant::now();
         st.begin_session(
-            PathBuf::from("output/test_cycles"),
+            PathBuf::from("output/test_rt"),
             8,
-            1024,
+            2048,
             3,
             64,
             "RX 9070 XT".into(),
         );
         st.apply_event(
-            &CyclesEvent::BlockLoading {
+            &RenderEvent::BlockLoading {
                 bx: 0,
                 by: 0,
                 x0: 0,
                 y0: 0,
-                x1: 3,
-                y1: 3,
+                x1: 7,
+                y1: 7,
                 message: None,
             },
             now,
@@ -3351,7 +3358,7 @@ mod tests {
         assert!(st.active_block.is_some());
 
         st.apply_event(
-            &CyclesEvent::TileStart {
+            &RenderEvent::TileStart {
                 tx: 2,
                 ty: 1,
                 zoom: 3,
@@ -3361,12 +3368,12 @@ mod tests {
         assert_eq!(st.active_tile.as_ref().map(|t| (t.tx, t.ty)), Some((2, 1)));
 
         let act = st.apply_event(
-            &CyclesEvent::TileDone {
+            &RenderEvent::TileDone {
                 tx: 2,
                 ty: 1,
                 zoom: 3,
-                path: "tiles/z3/001/002.png".into(),
-                elapsed_s: 2.0,
+                path: "tiles/z3/001/002.jxl".into(),
+                elapsed_s: 0.5,
                 completed: 1,
                 total: 64,
                 skipped: false,
@@ -3377,19 +3384,18 @@ mod tests {
         assert!(st.active_tile.is_none());
         assert!(st.completed_tiles.contains(&(2, 1)));
         assert!(st.recent_arrivals.contains_key(&(3, 2, 1)));
-        assert!((st.avg_sec_per_tile().unwrap() - 2.0).abs() < 1e-4);
-        assert!((st.eta_seconds().unwrap() - 126.0).abs() < 1e-3);
+        assert!((st.avg_sec_per_tile().unwrap() - 0.5).abs() < 1e-4);
+        assert!((st.eta_seconds().unwrap() - 31.5).abs() < 1e-3);
 
-        // Verify tile range parser & CLI builder never passes --cycles-device HIP
         assert_eq!(parse_tile_range_str("34,43..35,44", 75), Some((34, 43, 35, 44)));
         assert_eq!(parse_tile_range_str("10,12", 75), Some((10, 12, 10, 12)));
         assert_eq!(parse_tile_range_str("99,99", 75), None);
 
-        let cfg = CyclesRenderConfig::new(Path::new("."), None, None, None);
+        let cfg = RenderConfig::new(Path::new("."), None);
         let args = cfg.build_render_args();
+        assert!(args.contains(&"--pyramid".to_string()));
         assert!(args.contains(&"--events-jsonl".to_string()));
-        assert!(args.contains(&"--factory-startup".to_string()));
-        assert!(!args.contains(&"--cycles-device".to_string()));
+        assert!(args.contains(&"--preset".to_string()));
     }
 
     #[test]
@@ -3601,7 +3607,7 @@ mod tests {
         let now = Instant::now();
         st.begin_session(tmp.clone(), 4, 512, 2, 16, "RX 9070 XT".into());
         let act = st.apply_event(
-            &CyclesEvent::TileSkipped {
+            &RenderEvent::TileSkipped {
                 tx: 1,
                 ty: 2,
                 zoom: 2,

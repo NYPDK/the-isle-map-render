@@ -1,5 +1,5 @@
 use crate::Camera;
-use crate::cycles_runner::{CyclesEvent, resolve_event_tile_path};
+use crate::render_runner::{RenderEvent, resolve_event_tile_path};
 use crate::map_source::MapSource;
 use crate::pyramid_builder::PyramidProgress;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -165,11 +165,11 @@ impl LiveSpectacleState {
         self.started_at = Some(Instant::now());
         self.finished_at = None;
         self.active_gpu = gpu_label;
-        self.phase = "Initializing Cycles...".to_string();
+        self.phase = "Initializing Vulkan RT...".to_string();
         self.last_error = None;
         self.show_blueprint_grid = true;
         self.push_log(format!(
-            "[Studio] Live Cycles render started: {}x{} grid @ {}px ({} tiles)",
+            "[Studio] Live RT render started: {}x{} grid @ {}px ({} tiles)",
             self.grid, self.grid, self.tile_size, self.total_count
         ));
     }
@@ -181,15 +181,15 @@ impl LiveSpectacleState {
         self.logs.push_back(line);
     }
 
-    pub fn apply_event(&mut self, ev: &CyclesEvent, now: Instant) -> LiveSpectacleAction {
+    pub fn apply_event(&mut self, ev: &RenderEvent, now: Instant) -> LiveSpectacleAction {
         match ev {
-            CyclesEvent::Devices { devices } => {
+            RenderEvent::Devices { devices } => {
                 if let Some(sel) = devices.iter().find(|d| d.recommended) {
                     self.active_gpu = format!("{} ({})", sel.name, sel.backend);
                 }
                 LiveSpectacleAction::None
             }
-            CyclesEvent::Init {
+            RenderEvent::Init {
                 grid,
                 tile_size,
                 max_zoom,
@@ -214,14 +214,14 @@ impl LiveSpectacleState {
                         self.active_gpu = dev.clone();
                     }
                 }
-                self.phase = "Cycles Ready".to_string();
+                self.phase = "Vulkan RT Ready".to_string();
                 self.push_log(format!(
-                    "[Cycles] Init {}x{} (z{}, {}px) on {} | {} target tiles",
+                    "[RT] Init {}x{} (z{}, {}px) on {} | {} target tiles",
                     self.grid, self.grid, self.max_zoom, self.tile_size, self.active_gpu, self.total_count
                 ));
                 LiveSpectacleAction::None
             }
-            CyclesEvent::BlockLoading {
+            RenderEvent::BlockLoading {
                 bx,
                 by,
                 x0,
@@ -241,11 +241,11 @@ impl LiveSpectacleState {
                 self.phase = format!("Loading Block [{x0},{y0}..{x1},{y1}]");
                 let msg = message
                     .clone()
-                    .unwrap_or_else(|| format!("Building Cycles BVH for macro-block ({bx},{by}) [{x0},{y0}..{x1},{y1}]"));
-                self.push_log(format!("[Cycles] {msg}"));
+                    .unwrap_or_else(|| format!("Building RT TLAS for block ({bx},{by}) [{x0},{y0}..{x1},{y1}]"));
+                self.push_log(format!("[RT] {msg}"));
                 LiveSpectacleAction::None
             }
-            CyclesEvent::TileStart { tx, ty, zoom } => {
+            RenderEvent::TileStart { tx, ty, zoom } => {
                 let z = if *zoom == 0 && self.max_zoom > 0 {
                     self.max_zoom
                 } else {
@@ -268,7 +268,7 @@ impl LiveSpectacleState {
                     LiveSpectacleAction::None
                 }
             }
-            CyclesEvent::TileDone {
+            RenderEvent::TileDone {
                 tx,
                 ty,
                 zoom,
@@ -311,7 +311,7 @@ impl LiveSpectacleState {
                 }
                 self.recent_arrivals.insert((z, *tx, *ty), now);
                 self.push_log(format!(
-                    "[Cycles] Tile z{z} ({tx:03},{ty:03}) {} in {:.2}s ({}/{})",
+                    "[RT] Tile z{z} ({tx:03},{ty:03}) {} in {:.2}s ({}/{})",
                     if *skipped { "skipped" } else { "done" },
                     elapsed_s,
                     self.completed_count,
@@ -322,7 +322,7 @@ impl LiveSpectacleState {
                         .join("tiles")
                         .join(format!("z{z}"))
                         .join(format!("{ty:03}"))
-                        .join(format!("{tx:03}.png"))
+                        .join(format!("{tx:03}.jxl"))
                 } else {
                     resolve_event_tile_path(&self.out_dir, path)
                 };
@@ -334,7 +334,7 @@ impl LiveSpectacleState {
                     follow_tile: self.follow_active_tile,
                 }
             }
-            CyclesEvent::TileSkipped {
+            RenderEvent::TileSkipped {
                 tx,
                 ty,
                 zoom,
@@ -367,7 +367,7 @@ impl LiveSpectacleState {
                             .join("tiles")
                             .join(format!("z{z}"))
                             .join(format!("{ty:03}"))
-                            .join(format!("{tx:03}.png"))
+                            .join(format!("{tx:03}.jxl"))
                     });
                 LiveSpectacleAction::ReloadTile {
                     z,
@@ -377,7 +377,7 @@ impl LiveSpectacleState {
                     follow_tile: false,
                 }
             }
-            CyclesEvent::Error { message, fatal } => {
+            RenderEvent::Error { message, fatal } => {
                 self.last_error = Some(message.clone());
                 self.push_log(format!("[ERROR] {message}"));
                 if *fatal {
@@ -387,7 +387,7 @@ impl LiveSpectacleState {
                 }
                 LiveSpectacleAction::None
             }
-            CyclesEvent::Finished {
+            RenderEvent::Finished {
                 completed,
                 skipped,
                 total,
@@ -409,7 +409,7 @@ impl LiveSpectacleState {
                 }
                 self.phase = format!("Render Complete ({:.1}s)", elapsed_s);
                 self.push_log(format!(
-                    "[Cycles] Finished: {}/{} tiles ({} skipped) in {:.1}s",
+                    "[RT] Finished: {}/{} tiles ({} skipped) in {:.1}s",
                     self.completed_count, self.total_count, self.skipped_count, elapsed_s
                 ));
                 LiveSpectacleAction::RenderFinished {
@@ -429,11 +429,11 @@ impl LiveSpectacleState {
             self.finished_at = Some(now);
             if cancelled {
                 self.phase = "Render Stopped".to_string();
-                self.push_log("[Studio] Cycles render stopped by user.".to_string());
+                self.push_log("[Studio] Vulkan RT render stopped by user.".to_string());
             } else if success {
                 self.phase = "Render Complete".to_string();
             } else {
-                let msg = format!("Blender exited with code {:?}", code);
+                let msg = format!("Renderer exited with code {:?}", code);
                 self.phase = msg.clone();
                 self.last_error = Some(msg.clone());
                 self.push_log(format!("[ERROR] {msg}"));
@@ -504,7 +504,7 @@ impl LiveSpectacleState {
         self.skipped_count = 0;
         self.started_at = Some(now - Duration::from_secs(34));
         self.finished_at = None;
-        self.active_gpu = "AMD Radeon RX 9070 XT (HIP)".to_string();
+        self.active_gpu = "AMD Radeon RX 9070 XT (Vulkan RT)".to_string();
         self.phase = "Tracing Tile (36, 44)".to_string();
         self.follow_active_tile = false;
         self.show_blueprint_grid = true;
@@ -546,13 +546,13 @@ impl LiveSpectacleState {
             started_at: now - Duration::from_millis(1650),
         });
         self.phase = format!("Tracing Tile ({}, {})", bx0 + 2, by0 + 2);
-        self.tile_times_s = VecDeque::from([3.4, 3.2, 3.6, 3.1, 3.5]);
+        self.tile_times_s = VecDeque::from([0.44, 0.41, 0.46, 0.39, 0.43]);
         self.logs = VecDeque::from([
-            "[Cycles] Discrete GPU: AMD Radeon RX 9070 XT (HIP) | Disabled iGPU: AMD Ryzen 7 7800X3D".into(),
-            format!("[Cycles] Building persistent BVH for macro-block [{bx0},{by0}..{},{}]", bx0 + 3, by0 + 3),
-            format!("[Cycles] Tile z{max_zoom} ({:03},{:03}) done in 3.24s (9/16)", bx0, by0 + 2),
-            format!("[Cycles] Tile z{max_zoom} ({:03},{:03}) done in 3.12s (10/16)", bx0 + 1, by0 + 2),
-            format!("[Cycles] Tracing tile z{max_zoom} ({:03},{:03}) @ 64 spp + OIDN...", bx0 + 2, by0 + 2),
+            "[RT] Discrete GPU: AMD Radeon RX 9070 XT (Vulkan RT) | 8 sun / 16 GI samples".into(),
+            format!("[RT] Building persistent TLAS for block [{bx0},{by0}..{},{}]", bx0 + 3, by0 + 3),
+            format!("[RT] Tile z{max_zoom} ({:03},{:03}) done in 0.41s (9/16)", bx0, by0 + 2),
+            format!("[RT] Tile z{max_zoom} ({:03},{:03}) done in 0.39s (10/16)", bx0 + 1, by0 + 2),
+            format!("[RT] Tracing tile z{max_zoom} ({:03},{:03}) with Snell RT water + GI...", bx0 + 2, by0 + 2),
         ]);
     }
 
@@ -972,7 +972,7 @@ impl LiveSpectacleState {
                             }
                             if ui
                                 .selectable_label(self.show_log_drawer, "Logs")
-                                .on_hover_text("Toggle live Cycles console log drawer")
+                                .on_hover_text("Toggle live RT renderer console log drawer")
                                 .clicked()
                             {
                                 self.show_log_drawer = !self.show_log_drawer;
@@ -1073,7 +1073,7 @@ impl LiveSpectacleState {
                     ui.set_width(640.0);
                     ui.horizontal(|ui| {
                         ui.strong(
-                            egui::RichText::new("Live Cycles Console")
+                            egui::RichText::new("Live Vulkan RT Console")
                                 .small()
                                 .color(egui::Color32::from_rgb(140, 210, 250)),
                         );

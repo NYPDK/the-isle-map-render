@@ -3,52 +3,35 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct DiscoveredTools {
     pub repo_root: PathBuf,
-    pub blender: Option<PathBuf>,
+    pub renderer_bin: Option<PathBuf>,
     pub dotnet: Option<PathBuf>,
     pub extractor_bin: Option<PathBuf>,
     pub extractor_csproj: Option<PathBuf>,
-    pub render_script: Option<PathBuf>,
-    pub build_project_script: Option<PathBuf>,
 }
 
 impl DiscoveredTools {
     pub fn discover() -> Self {
         let repo_root = detect_repo_root();
-        let blender = detect_blender();
+        let renderer_bin = detect_renderer_bin(&repo_root);
         let dotnet = detect_dotnet();
         let extractor_bin = detect_extractor_bin(&repo_root);
         let extractor_csproj = find_existing(&[
             repo_root.join("extractor").join("IsleMapExtractor.csproj"),
             PathBuf::from("extractor").join("IsleMapExtractor.csproj"),
         ]);
-        let render_script = find_existing(&[
-            repo_root.join("blender_renderer").join("render_tiles.py"),
-            PathBuf::from("blender_renderer").join("render_tiles.py"),
-        ]);
-        let build_project_script = find_existing(&[
-            repo_root.join("blender_renderer").join("build_project.py"),
-            PathBuf::from("blender_renderer").join("build_project.py"),
-        ]);
         Self {
             repo_root,
-            blender,
+            renderer_bin,
             dotnet,
             extractor_bin,
             extractor_csproj,
-            render_script,
-            build_project_script,
         }
     }
 
-    pub fn refresh_scripts(&mut self) {
-        self.render_script = find_existing(&[
-            self.repo_root.join("blender_renderer").join("render_tiles.py"),
-            PathBuf::from("blender_renderer").join("render_tiles.py"),
-        ]);
-        self.build_project_script = find_existing(&[
-            self.repo_root.join("blender_renderer").join("build_project.py"),
-            PathBuf::from("blender_renderer").join("build_project.py"),
-        ]);
+    pub fn refresh_tools(&mut self) {
+        self.renderer_bin = detect_renderer_bin(&self.repo_root);
+        self.dotnet = detect_dotnet();
+        self.extractor_bin = detect_extractor_bin(&self.repo_root);
     }
 }
 
@@ -75,7 +58,7 @@ pub fn user_home_dir() -> Option<PathBuf> {
     None
 }
 
-/// Locates the project root containing `blender_renderer/`, `extractor/`, `output/`, or `extracted/`.
+/// Locates the project root containing `renderer/`, `extractor/`, `output/`, or `extracted/`.
 pub fn detect_repo_root() -> PathBuf {
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
@@ -99,11 +82,11 @@ pub fn detect_repo_root() -> PathBuf {
     }
 
     for candidate in &roots {
-        let has_blender = candidate.join("blender_renderer").is_dir();
+        let has_renderer = candidate.join("renderer").is_dir();
         let has_extractor = candidate.join("extractor").is_dir();
         let has_output = candidate.join("output").is_dir();
         let has_extracted = candidate.join("extracted").is_dir();
-        if has_blender || (has_extractor && (has_output || has_extracted)) || has_extractor {
+        if has_renderer || (has_extractor && (has_output || has_extracted)) || has_extractor {
             return candidate.clone();
         }
     }
@@ -128,51 +111,38 @@ pub fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Cross-platform Blender auto-detection (Linux + Windows + macOS).
-pub fn detect_blender() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("blender") {
+/// Finds the native `isle-map-render` executable (sibling in bundle, release build, debug build, or PATH).
+pub fn detect_renderer_bin(repo_root: &Path) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "isle-map-render.exe"
+    } else {
+        "isle-map-render"
+    };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(exe_name));
+        }
+    }
+    candidates.push(
+        repo_root
+            .join("renderer")
+            .join("target")
+            .join("release")
+            .join(exe_name),
+    );
+    candidates.push(
+        repo_root
+            .join("renderer")
+            .join("target")
+            .join("debug")
+            .join(exe_name),
+    );
+    candidates.push(repo_root.join("target").join("release").join(exe_name));
+    if let Some(p) = find_existing(&candidates) {
         return Some(p);
     }
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(home) = user_home_dir() {
-        candidates.push(home.join(".local").join("bin").join("blender"));
-        if cfg!(windows) {
-            candidates.push(home.join(".local").join("bin").join("blender.exe"));
-        }
-    }
-
-    if cfg!(windows) {
-        // Scan Program Files\Blender Foundation\Blender *\blender.exe (newest version first)
-        let mut bases = vec![PathBuf::from(r"C:\Program Files\Blender Foundation")];
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            bases.push(PathBuf::from(pf).join("Blender Foundation"));
-        }
-        if let Ok(la) = std::env::var("LOCALAPPDATA") {
-            bases.push(PathBuf::from(la).join("Programs").join("Blender Foundation"));
-        }
-        let mut found_win: Vec<PathBuf> = Vec::new();
-        for base in bases {
-            if let Ok(entries) = std::fs::read_dir(&base) {
-                for entry in entries.flatten() {
-                    let exe = entry.path().join("blender.exe");
-                    if exe.is_file() {
-                        found_win.push(exe);
-                    }
-                }
-            }
-        }
-        found_win.sort_by(|a, b| b.cmp(a));
-        candidates.extend(found_win);
-    } else if cfg!(target_os = "macos") {
-        candidates.push(PathBuf::from("/Applications/Blender.app/Contents/MacOS/Blender"));
-    } else {
-        candidates.push(PathBuf::from("/usr/bin/blender"));
-        candidates.push(PathBuf::from("/usr/local/bin/blender"));
-        candidates.push(PathBuf::from("/snap/bin/blender"));
-    }
-
-    candidates.into_iter().find(|p| p.is_file())
+    find_in_path("isle-map-render")
 }
 
 /// Cross-platform .NET SDK / runtime auto-detection (Linux + Windows).
@@ -233,7 +203,7 @@ pub fn detect_extractor_bin(repo_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Scans `output/` (and parent `../output/` if inside a subfolder) for loadable map directories.
+/// Scans `output/` for loadable map directories.
 pub fn scan_map_sources(repo_root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let search_dirs = [repo_root.join("output"), PathBuf::from("output")];
@@ -294,13 +264,12 @@ pub fn scan_navmesh_files(repo_root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Pure-logic helper to classify whether a Cycles GPU device name represents an integrated GPU.
+/// Pure-logic helper to classify whether a GPU device name represents an integrated GPU.
 pub fn is_likely_igpu(name: &str, backend: &str) -> bool {
     if backend.eq_ignore_ascii_case("CPU") {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    // Discrete Radeon RX / RTX / GTX / Arc cards are not iGPUs
     if lower.contains("radeon rx")
         || lower.contains("rtx ")
         || lower.contains("gtx ")

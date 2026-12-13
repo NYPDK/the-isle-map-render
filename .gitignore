@@ -30,16 +30,9 @@ snapshot_*.png
 *.rgba8
 *.r8
 
-# Python bytecode from reference readers and Cycles scripts
+# Python bytecode from reference readers
 __pycache__/
 *.py[cod]
-
-# Blender project files and backups (generated on demand via blender_renderer/build_project.py)
-*.blend
-*.blend1
-*.blend2
-*.blend@
-!blender_renderer/templates/*.blend
 
 # Local game paths, AES keys & UE5 game/mapping files (keep example template only)
 MapAES/*
@@ -62,6 +55,7 @@ vendor/
 extractor/bin/
 extractor/obj/
 target/
+renderer/target/
 viewer/target/
 navmesh/target/
 *.pdb
