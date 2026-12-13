@@ -405,7 +405,7 @@ public static class OpenFormatExporter
             string relFile = $"meshes/c_{id:D6}.{meshExt}";
             if (opts.ExportIndividualMeshes && cm.Verts.Length >= 9 && cm.Indices.Length >= 3)
             {
-                var fullOut = Path.Combine(outDir, relFile);
+                var fullOut = Path.Combine(meshOutDir, $"c_{id:D6}.{meshExt}");
                 if (meshIsObj)
                     WriteCollisionMeshObj(fullOut, cm, opts.Coords);
                 else

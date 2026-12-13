@@ -2,6 +2,7 @@
 extracted/
 exported/
 output/
+dist/
 scratch/
 navmesh.bin
 navmesh*.glb
@@ -29,9 +30,16 @@ snapshot_*.png
 *.rgba8
 *.r8
 
-# Python bytecode from reference readers
+# Python bytecode from reference readers and Cycles scripts
 __pycache__/
 *.py[cod]
+
+# Blender project files and backups (generated on demand via blender_renderer/build_project.py)
+*.blend
+*.blend1
+*.blend2
+*.blend@
+!blender_renderer/templates/*.blend
 
 # Local game paths, AES keys & UE5 game/mapping files (keep example template only)
 MapAES/*
@@ -53,7 +61,7 @@ vendor/
 # Build artifacts (.NET & Rust)
 extractor/bin/
 extractor/obj/
-renderer/target/
+target/
 viewer/target/
 navmesh/target/
 *.pdb
