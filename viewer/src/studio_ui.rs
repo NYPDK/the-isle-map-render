@@ -14,7 +14,7 @@ use crate::tools_runner::{
 use std::path::{Path, PathBuf};
 
 pub const TOP_BAR_HEIGHT: f32 = 38.0;
-pub const INSPECTOR_WIDTH: f32 = 372.0;
+pub const INSPECTOR_WIDTH: f32 = 392.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum StudioTab {
@@ -114,7 +114,7 @@ pub fn glass_panel_frame(ctx: &egui::Context) -> egui::Frame {
 }
 
 fn section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let card_w = (ui.available_width() - 6.0).max(200.0);
+    let card_w = ui.max_rect().width().min(ui.available_width()).max(220.0);
     egui::Frame::NONE
         .fill(egui::Color32::from_rgba_unmultiplied(16, 24, 38, 206))
         .stroke(egui::Stroke::new(
@@ -124,7 +124,7 @@ fn section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut e
         .corner_radius(egui::CornerRadius::same(7))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            let inner_w = (card_w - 20.0).max(180.0);
+            let inner_w = (card_w - 22.0).max(200.0);
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             ui.label(
@@ -160,6 +160,29 @@ fn status_pill(ui: &mut egui::Ui, text: &str, ok: bool) {
         });
 }
 
+fn truncated_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    selected_text: impl Into<egui::WidgetText>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let w = width.max(60.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(w, 20.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.set_max_width(w);
+            egui::ComboBox::from_id_salt(id_salt)
+                .width(w)
+                .truncate()
+                .selected_text(selected_text)
+                .show_ui(ui, add_contents);
+        },
+    );
+}
+
 fn path_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -168,20 +191,30 @@ fn path_row(
     target: BrowseTarget,
     mode: BrowseMode,
 ) {
+    let row_w = ui.max_rect().width().min(ui.available_width());
+    let spacing = ui.spacing().item_spacing.x;
+    let label_w = 56.0;
+    let browse_w = 58.0;
+    let edit_w = (row_w - label_w - browse_w - spacing * 2.0 - 2.0).max(60.0);
     ui.horizontal(|ui| {
         ui.add_sized(
-            egui::vec2(58.0, 20.0),
-            egui::Label::new(egui::RichText::new(label).small()),
+            egui::vec2(label_w, 20.0),
+            egui::Label::new(egui::RichText::new(label).small()).truncate(),
         );
         let mut s = path.to_string_lossy().to_string();
-        let avail = (ui.available_width() - 72.0).max(60.0);
         if ui
-            .add(egui::TextEdit::singleline(&mut s).desired_width(avail))
+            .add_sized(
+                egui::vec2(edit_w, 20.0),
+                egui::TextEdit::singleline(&mut s).clip_text(true),
+            )
             .changed()
         {
             *path = PathBuf::from(s);
         }
-        if ui.small_button("Browse").clicked() {
+        if ui
+            .add_sized(egui::vec2(browse_w, 20.0), egui::Button::new("Browse").small())
+            .clicked()
+        {
             browse.open_for(target, mode, label, path);
         }
     });
@@ -220,6 +253,7 @@ pub fn draw_top_bar(
         .exact_height(TOP_BAR_HEIGHT)
         .frame(top_frame)
         .show(ctx, |ui| {
+            let bar_w = ui.available_width();
             ui.horizontal_centered(|ui| {
                 // Studio brand + collapsible inspector toggle
                 let insp_txt = if *inspector_open {
@@ -231,8 +265,13 @@ pub fn draw_top_bar(
                     *inspector_open = !*inspector_open;
                 }
                 ui.separator();
+                let brand_txt = if bar_w >= 1060.0 {
+                    "THE ISLE MAP STUDIO"
+                } else {
+                    "ISLE STUDIO"
+                };
                 ui.strong(
-                    egui::RichText::new("THE ISLE MAP STUDIO")
+                    egui::RichText::new(brand_txt)
                         .size(12.5)
                         .color(egui::Color32::from_rgb(125, 220, 255)),
                 );
@@ -247,20 +286,28 @@ pub fn draw_top_bar(
                 } else {
                     format!("{:.1} cm/px", screen_cm_per_px)
                 };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{res_txt}  |  z{target_z}/{}  |  {:.0}%  |  {fps:.0} FPS  |  VRAM {cache_mb_used} MB ({res_tiles}t{})",
-                        source.max_zoom,
-                        cam_zoom * 100.0,
-                        if inflight > 0 {
-                            format!(" +{inflight}")
-                        } else {
-                            String::new()
-                        }
-                    ))
-                    .small()
-                    .color(egui::Color32::from_rgb(154, 192, 224)),
-                );
+                if bar_w >= 1220.0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{res_txt}  |  z{target_z}/{}  |  {:.0}%  |  {fps:.0} FPS  |  VRAM {cache_mb_used} MB ({res_tiles}t{})",
+                            source.max_zoom,
+                            cam_zoom * 100.0,
+                            if inflight > 0 {
+                                format!(" +{inflight}")
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(154, 192, 224)),
+                    );
+                } else if bar_w >= 920.0 {
+                    ui.label(
+                        egui::RichText::new(format!("{res_txt} | z{target_z} | {fps:.0} FPS"))
+                            .small()
+                            .color(egui::Color32::from_rgb(154, 192, 224)),
+                    );
+                }
 
                 if spectacle.active {
                     status_pill(ui, "RT LIVE", true);
@@ -351,7 +398,7 @@ pub fn draw_left_inspector(
     current_view_bounds_cm: [f32; 4],
     browser: &mut FileBrowserModal,
     actions: &mut StudioUiActions,
-) {
+) -> f32 {
     let side_frame = egui::Frame::NONE
         .fill(egui::Color32::from_rgba_unmultiplied(11, 17, 27, 232))
         .stroke(egui::Stroke::new(
@@ -360,9 +407,11 @@ pub fn draw_left_inspector(
         ))
         .inner_margin(egui::Margin::symmetric(10, 8));
 
-    egui::SidePanel::left("studio_inspector_panel")
-        .resizable(false)
-        .exact_width(INSPECTOR_WIDTH)
+    let resp = egui::SidePanel::left("studio_inspector_panel")
+        .resizable(true)
+        .default_width(INSPECTOR_WIDTH)
+        .min_width(340.0)
+        .max_width(560.0)
         .frame(side_frame)
         .show(ctx, |ui| {
             // 4 crisp workspace tabs
@@ -388,55 +437,79 @@ pub fn draw_left_inspector(
             ui.separator();
             ui.add_space(4.0);
 
+            // Lock inner content width strictly to the SidePanel's visible viewport (minus scrollbar reserve)
+            // so no child widget can ever blow out ScrollArea width and clip cards on the right edge!
+            let panel_inner_w = ui.available_width();
+            let content_w = (panel_inner_w - 14.0).max(260.0);
+            let rt_footer_reserve = if *active_tab == StudioTab::RtRender {
+                96.0
+            } else {
+                0.0
+            };
+            let scroll_max_h = (ui.available_height() - rt_footer_reserve).max(140.0);
+
             egui::ScrollArea::vertical()
+                .max_height(scroll_max_h)
                 .auto_shrink([false, false])
-                .show(ui, |ui| match *active_tab {
-                    StudioTab::MapNav => draw_map_nav_tab(
-                        ui,
-                        source,
-                        map_path_input,
-                        discovered_maps,
-                        nav,
-                        show_grid,
-                        ruler_mode,
-                        ruler_a,
-                        ruler_b,
-                        browser,
-                        actions,
-                    ),
-                    StudioTab::RtRender => draw_render_tab(
-                        ui,
-                        tools,
-                        discovered_scenes,
-                        render_cfg,
-                        gpu_devices,
-                        gpu_probe_error,
-                        probing_gpus,
-                        render_running,
-                        spectacle,
-                        browser,
-                        actions,
-                    ),
-                    StudioTab::ExtractExport => draw_extract_tab(
-                        ui,
-                        tools,
-                        extractor_cfg,
-                        extractor_runner,
-                        current_view_bounds_cm,
-                        browser,
-                        actions,
-                    ),
-                    StudioTab::NavMeshStudio => draw_navmesh_studio_tab(
-                        ui,
-                        discovered_navmeshes,
-                        nav_studio_cfg,
-                        nav_studio_runner,
-                        current_view_bounds_cm,
-                        browser,
-                        actions,
-                    ),
+                .show(ui, |ui| {
+                    ui.set_min_width(content_w);
+                    ui.set_max_width(content_w);
+                    match *active_tab {
+                        StudioTab::MapNav => draw_map_nav_tab(
+                            ui,
+                            source,
+                            map_path_input,
+                            discovered_maps,
+                            nav,
+                            show_grid,
+                            ruler_mode,
+                            ruler_a,
+                            ruler_b,
+                            browser,
+                            actions,
+                        ),
+                        StudioTab::RtRender => draw_render_tab(
+                            ui,
+                            tools,
+                            discovered_scenes,
+                            render_cfg,
+                            gpu_devices,
+                            gpu_probe_error,
+                            probing_gpus,
+                            spectacle,
+                            browser,
+                            actions,
+                        ),
+                        StudioTab::ExtractExport => draw_extract_tab(
+                            ui,
+                            tools,
+                            extractor_cfg,
+                            extractor_runner,
+                            current_view_bounds_cm,
+                            browser,
+                            actions,
+                        ),
+                        StudioTab::NavMeshStudio => draw_navmesh_studio_tab(
+                            ui,
+                            discovered_navmeshes,
+                            nav_studio_cfg,
+                            nav_studio_runner,
+                            current_view_bounds_cm,
+                            browser,
+                            actions,
+                        ),
+                    }
                 });
+
+            // Always-visible pinned action footer on RT Render tab (never hidden below scroll fold!)
+            if *active_tab == StudioTab::RtRender {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(5.0);
+                draw_render_action_footer(ui, panel_inner_w, render_running, spectacle, actions);
+            }
         });
+    resp.response.rect.width()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -455,12 +528,19 @@ fn draw_map_nav_tab(
 ) {
     section_card(ui, "Map Source", |ui| {
         if !discovered_maps.is_empty() {
+            let row_w = ui.max_rect().width().min(ui.available_width());
+            let spacing = ui.spacing().item_spacing.x;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Detected:").small());
-                egui::ComboBox::from_id_salt("detected_maps_combo")
-                    .width(ui.available_width() - 4.0)
-                    .selected_text(source.map_name.as_str())
-                    .show_ui(ui, |ui| {
+                ui.add_sized(
+                    egui::vec2(56.0, 20.0),
+                    egui::Label::new(egui::RichText::new("Detected:").small()),
+                );
+                truncated_combo(
+                    ui,
+                    "detected_maps_combo",
+                    row_w - 56.0 - spacing,
+                    source.map_name.as_str(),
+                    |ui| {
                         for p in discovered_maps {
                             let lbl = p
                                 .file_name()
@@ -471,24 +551,38 @@ fn draw_map_nav_tab(
                                 actions.load_map_path = Some(p.clone());
                             }
                         }
-                    });
+                    },
+                );
             });
         }
-        ui.horizontal(|ui| {
-            let avail = (ui.available_width() - 108.0).max(90.0);
-            ui.add(egui::TextEdit::singleline(map_path_input).desired_width(avail));
-            if ui.small_button("Browse").clicked() {
-                browser.open_for(
-                    BrowseTarget::MapSource,
-                    BrowseMode::Any,
-                    "Open Map Directory or Image",
-                    Path::new(map_path_input.as_str()),
+        {
+            let row_w = ui.max_rect().width().min(ui.available_width());
+            let spacing = ui.spacing().item_spacing.x;
+            let edit_w = (row_w - 58.0 - 46.0 - spacing * 2.0 - 2.0).max(60.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(edit_w, 20.0),
+                    egui::TextEdit::singleline(map_path_input).clip_text(true),
                 );
-            }
-            if ui.small_button("Open").clicked() {
-                actions.load_map_path = Some(PathBuf::from(map_path_input.trim()));
-            }
-        });
+                if ui
+                    .add_sized(egui::vec2(58.0, 20.0), egui::Button::new("Browse").small())
+                    .clicked()
+                {
+                    browser.open_for(
+                        BrowseTarget::MapSource,
+                        BrowseMode::Any,
+                        "Open Map Directory or Image",
+                        Path::new(map_path_input.as_str()),
+                    );
+                }
+                if ui
+                    .add_sized(egui::vec2(46.0, 20.0), egui::Button::new("Open").small())
+                    .clicked()
+                {
+                    actions.load_map_path = Some(PathBuf::from(map_path_input.trim()));
+                }
+            });
+        }
         ui.label(
             egui::RichText::new(format!(
                 "{}x{} px  |  {:.2} cm/px  |  grid {}x{} (z0..z{})  |  {}",
@@ -503,7 +597,7 @@ fn draw_map_nav_tab(
             .small()
             .color(egui::Color32::from_rgb(160, 198, 230)),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.small_button("Reload Tiles [F5]").clicked() {
                 actions.reload_tiles = true;
             }
@@ -559,7 +653,6 @@ fn draw_render_tab(
     gpu_devices: &[GpuDeviceInfo],
     gpu_probe_error: Option<&str>,
     probing_gpus: bool,
-    render_running: bool,
     spectacle: &mut LiveSpectacleState,
     browser: &mut FileBrowserModal,
     actions: &mut StudioUiActions,
@@ -568,7 +661,7 @@ fn draw_render_tab(
     section_card(ui, "Native Vulkan RT Engine", |ui| {
         let bin_ok = cfg.renderer_bin.is_file() || tools.renderer_bin.is_some();
         let has_rt_gpu = gpu_devices.iter().any(|d| d.is_discrete && d.has_hw_rt);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             status_pill(
                 ui,
                 if bin_ok { "Renderer Ready" } else { "Renderer Missing" },
@@ -591,8 +684,15 @@ fn draw_render_tab(
             BrowseMode::File,
         );
 
+        let row_w = ui.max_rect().width().min(ui.available_width());
+        let spacing = ui.spacing().item_spacing.x;
+        let label_w = 56.0;
+        let refresh_w = 58.0;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("GPU:").small());
+            ui.add_sized(
+                egui::vec2(label_w, 20.0),
+                egui::Label::new(egui::RichText::new("GPU:").small()),
+            );
             let selected_text = if cfg.device_id == "auto" {
                 gpu_devices
                     .iter()
@@ -606,31 +706,34 @@ fn draw_render_tab(
                     .map(|d| d.display_label())
                     .unwrap_or_else(|| cfg.device_id.clone())
             };
-            egui::ComboBox::from_id_salt("rt_gpu_combo")
-                .width((ui.available_width() - 88.0).max(110.0))
-                .selected_text(selected_text)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut cfg.device_id,
-                        "auto".to_string(),
-                        "Auto (Discrete RT GPU Only)",
-                    );
-                    for d in gpu_devices {
-                        let txt = if d.is_igpu {
-                            egui::RichText::new(d.display_label())
-                                .color(egui::Color32::from_rgb(252, 200, 90))
-                        } else if d.is_discrete {
-                            egui::RichText::new(d.display_label())
-                                .color(egui::Color32::from_rgb(115, 240, 175))
-                        } else {
-                            egui::RichText::new(d.display_label())
-                        };
-                        ui.selectable_value(&mut cfg.device_id, d.id.clone(), txt);
-                    }
-                });
-            let refresh_lbl = if probing_gpus { "Probing..." } else { "Refresh" };
+            let combo_w = (row_w - label_w - refresh_w - spacing * 2.0 - 2.0).max(80.0);
+            truncated_combo(ui, "rt_gpu_combo", combo_w, selected_text, |ui| {
+                ui.selectable_value(
+                    &mut cfg.device_id,
+                    "auto".to_string(),
+                    "Auto (Discrete RT GPU Only)",
+                );
+                for d in gpu_devices {
+                    let txt = if d.is_igpu {
+                        egui::RichText::new(d.display_label())
+                            .color(egui::Color32::from_rgb(252, 200, 90))
+                    } else if d.is_discrete {
+                        egui::RichText::new(d.display_label())
+                            .color(egui::Color32::from_rgb(115, 240, 175))
+                    } else {
+                        egui::RichText::new(d.display_label())
+                    };
+                    ui.selectable_value(&mut cfg.device_id, d.id.clone(), txt);
+                }
+            });
+            let refresh_lbl = if probing_gpus { "Probe..." } else { "Refresh" };
             if ui
-                .add_enabled(!probing_gpus, egui::Button::new(refresh_lbl).small())
+                .add_enabled(
+                    !probing_gpus,
+                    egui::Button::new(refresh_lbl)
+                        .small()
+                        .min_size(egui::vec2(refresh_w, 20.0)),
+                )
                 .on_hover_text("Query available Vulkan/DX12/Metal GPUs (--list-devices)")
                 .clicked()
             {
@@ -661,22 +764,31 @@ fn draw_render_tab(
     // 2. Scene & Output paths
     section_card(ui, "Scene & Output", |ui| {
         if !discovered_scenes.is_empty() {
+            let row_w = ui.max_rect().width().min(ui.available_width());
+            let spacing = ui.spacing().item_spacing.x;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Detected Scene:").small());
-                egui::ComboBox::from_id_salt("detected_scene_combo")
-                    .width(ui.available_width() - 4.0)
-                    .selected_text(
-                        cfg.scene_dir
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("scene"),
-                    )
-                    .show_ui(ui, |ui| {
+                ui.add_sized(
+                    egui::vec2(56.0, 20.0),
+                    egui::Label::new(egui::RichText::new("Detected:").small()),
+                );
+                let sel_scene = cfg
+                    .scene_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("scene")
+                    .to_string();
+                truncated_combo(
+                    ui,
+                    "detected_scene_combo",
+                    row_w - 56.0 - spacing,
+                    sel_scene,
+                    |ui| {
                         for sc in discovered_scenes {
                             let lbl = sc.file_name().and_then(|s| s.to_str()).unwrap_or("scene");
                             ui.selectable_value(&mut cfg.scene_dir, sc.clone(), lbl);
                         }
-                    });
+                    },
+                );
             });
         }
         path_row(
@@ -699,12 +811,19 @@ fn draw_render_tab(
 
     // 3. Resolution, Ray Tracing & Quality
     section_card(ui, "Grid, Resolution & Ray Tracing", |ui| {
+        let row_w = ui.max_rect().width().min(ui.available_width());
+        let spacing = ui.spacing().item_spacing.x;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Grid:").small());
-            egui::ComboBox::from_id_salt("grid_preset_combo")
-                .width(ui.available_width() - 4.0)
-                .selected_text(cfg.grid_preset.label())
-                .show_ui(ui, |ui| {
+            ui.add_sized(
+                egui::vec2(38.0, 20.0),
+                egui::Label::new(egui::RichText::new("Grid:").small()),
+            );
+            truncated_combo(
+                ui,
+                "grid_preset_combo",
+                row_w - 38.0 - spacing,
+                cfg.grid_preset.label(),
+                |ui| {
                     for preset in [
                         GridPreset::FastPreview4,
                         GridPreset::Medium16,
@@ -722,7 +841,8 @@ fn draw_render_tab(
                             }
                         }
                     }
-                });
+                },
+            );
         });
 
         if cfg.grid_preset == GridPreset::Custom {
@@ -732,14 +852,14 @@ fn draw_render_tab(
             });
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Tile px:").small());
             for sz in [1024u32, 2048, 4096] {
                 ui.selectable_value(&mut cfg.tile_size, sz, format!("{sz}"));
             }
         });
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Style:").small());
             for st in [
                 RenderStyleMode::Realistic,
@@ -750,16 +870,20 @@ fn draw_render_tab(
             }
         });
 
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut cfg.use_rt, "Hardware RT (Shadows + GI + Water)");
-        });
+        ui.checkbox(&mut cfg.use_rt, "Hardware RT (Shadows + GI + Water)");
         if cfg.use_rt {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Sun Rays:").small());
+                ui.add_sized(
+                    egui::vec2(68.0, 18.0),
+                    egui::Label::new(egui::RichText::new("Sun Rays:").small()),
+                );
                 ui.add(egui::Slider::new(&mut cfg.sun_samples, 4..=16));
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("GI Bounces:").small());
+                ui.add_sized(
+                    egui::vec2(68.0, 18.0),
+                    egui::Label::new(egui::RichText::new("GI Bounces:").small()),
+                );
                 ui.add(egui::Slider::new(&mut cfg.gi_samples, 8..=32));
             });
         }
@@ -842,7 +966,7 @@ fn draw_render_tab(
 
     // 5. Output Format, Sub-Range & Streaming Options
     section_card(ui, "Format, Foliage & Live Streaming", |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Format:").small());
             for fmt in [OutputFormat::Jxl, OutputFormat::Png] {
                 ui.selectable_value(&mut cfg.output_format, fmt, fmt.label());
@@ -850,41 +974,68 @@ fn draw_render_tab(
         });
         if cfg.output_format == OutputFormat::Jxl {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("JXL Dist:").small());
+                ui.add_sized(
+                    egui::vec2(56.0, 18.0),
+                    egui::Label::new(egui::RichText::new("JXL Dist:").small()),
+                );
                 ui.add(egui::Slider::new(&mut cfg.jxl_distance, 0.5..=2.5).fixed_decimals(2));
             });
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Effort:").small());
+                ui.add_sized(
+                    egui::vec2(56.0, 18.0),
+                    egui::Label::new(egui::RichText::new("Effort:").small()),
+                );
                 ui.add(egui::Slider::new(&mut cfg.jxl_effort, 1..=9));
             });
         }
 
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Tiles:").small());
-            ui.add(
-                egui::TextEdit::singleline(&mut cfg.tile_range)
-                    .hint_text("all (or x0,y0..x1,y1)")
-                    .desired_width(135.0),
-            );
-            let pick_lbl = if spectacle.picking_subrange {
-                "Dragging..."
-            } else {
-                "Pick Map"
-            };
-            if ui
-                .selectable_label(spectacle.picking_subrange, pick_lbl)
-                .on_hover_text("Click and drag on the map canvas to select a tile sub-region")
-                .clicked()
-            {
-                spectacle.picking_subrange = !spectacle.picking_subrange;
-                spectacle.subrange_drag_a = None;
-                spectacle.subrange_drag_b = None;
-            }
-            if !cfg.tile_range.is_empty() && ui.small_button("All").clicked() {
-                cfg.tile_range.clear();
-                spectacle.selected_subrange = None;
-            }
-        });
+        {
+            let row_w = ui.max_rect().width().min(ui.available_width());
+            let spacing = ui.spacing().item_spacing.x;
+            let label_w = 38.0;
+            let pick_w = 68.0;
+            let all_w = if cfg.tile_range.is_empty() { 0.0 } else { 32.0 + spacing };
+            let edit_w = (row_w - label_w - pick_w - all_w - spacing * 2.0 - 2.0).max(60.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(label_w, 20.0),
+                    egui::Label::new(egui::RichText::new("Tiles:").small()),
+                );
+                ui.add_sized(
+                    egui::vec2(edit_w, 20.0),
+                    egui::TextEdit::singleline(&mut cfg.tile_range)
+                        .hint_text("all (or x0,y0..x1,y1)")
+                        .clip_text(true),
+                );
+                let pick_lbl = if spectacle.picking_subrange {
+                    "Drag..."
+                } else {
+                    "Pick Map"
+                };
+                if ui
+                    .add_sized(
+                        egui::vec2(pick_w, 20.0),
+                        egui::Button::new(pick_lbl)
+                            .small()
+                            .selected(spectacle.picking_subrange),
+                    )
+                    .on_hover_text("Click and drag on the map canvas to select a tile sub-region")
+                    .clicked()
+                {
+                    spectacle.picking_subrange = !spectacle.picking_subrange;
+                    spectacle.subrange_drag_a = None;
+                    spectacle.subrange_drag_b = None;
+                }
+                if !cfg.tile_range.is_empty()
+                    && ui
+                        .add_sized(egui::vec2(32.0, 20.0), egui::Button::new("All").small())
+                        .clicked()
+                {
+                    cfg.tile_range.clear();
+                    spectacle.selected_subrange = None;
+                }
+            });
+        }
 
         ui.horizontal(|ui| {
             ui.checkbox(&mut cfg.grass, "UE5 Grass");
@@ -896,16 +1047,22 @@ fn draw_render_tab(
                 );
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut cfg.resume, "Resume");
             ui.checkbox(&mut cfg.auto_build_pyramid, "Auto-Build Pyramid");
             ui.checkbox(&mut spectacle.follow_active_tile, "Follow Tile");
         });
     });
+}
 
-    // 6. Action Buttons
-    ui.add_space(2.0);
-    let btn_w = (ui.available_width() - 6.0).max(200.0);
+fn draw_render_action_footer(
+    ui: &mut egui::Ui,
+    panel_inner_w: f32,
+    render_running: bool,
+    spectacle: &LiveSpectacleState,
+    actions: &mut StudioUiActions,
+) {
+    let btn_w = panel_inner_w.max(200.0);
     if render_running {
         if ui
             .add_sized(
@@ -938,7 +1095,8 @@ fn draw_render_tab(
 
     ui.add_space(5.0);
     ui.horizontal(|ui| {
-        let half = ((btn_w - 6.0) * 0.5).max(80.0);
+        let spacing = ui.spacing().item_spacing.x;
+        let half = ((btn_w - spacing) * 0.5).max(80.0);
         if ui
             .add_enabled(
                 !spectacle.pyramid_busy && !render_running,
@@ -1059,13 +1217,21 @@ fn draw_extract_tab(
                 BrowseTarget::ExtractorConfig,
                 BrowseMode::File,
             );
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Map:").small());
-                ui.add(
-                    egui::TextEdit::singleline(&mut cfg.map_path)
-                        .desired_width(ui.available_width() - 4.0),
-                );
-            });
+            {
+                let row_w = ui.max_rect().width().min(ui.available_width());
+                let spacing = ui.spacing().item_spacing.x;
+                let edit_w = (row_w - 56.0 - spacing - 2.0).max(80.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        egui::vec2(56.0, 20.0),
+                        egui::Label::new(egui::RichText::new("Map:").small()),
+                    );
+                    ui.add_sized(
+                        egui::vec2(edit_w, 20.0),
+                        egui::TextEdit::singleline(&mut cfg.map_path).clip_text(true),
+                    );
+                });
+            }
             path_row(
                 ui,
                 "Out Dir:",
@@ -1100,23 +1266,35 @@ fn draw_extract_tab(
                 BrowseTarget::ExtractorOutDir,
                 BrowseMode::Directory,
             );
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Bounds:").small());
-                ui.add(
-                    egui::TextEdit::singleline(&mut cfg.bounds)
-                        .hint_text("min_x,min_y,max_x,max_y")
-                        .desired_width(155.0),
-                );
-                if ui.small_button("Map View").clicked() {
-                    cfg.bounds = format!(
-                        "{:.0},{:.0},{:.0},{:.0}",
-                        current_view_bounds_cm[0],
-                        current_view_bounds_cm[1],
-                        current_view_bounds_cm[2],
-                        current_view_bounds_cm[3]
+            {
+                let row_w = ui.max_rect().width().min(ui.available_width());
+                let spacing = ui.spacing().item_spacing.x;
+                let edit_w = (row_w - 56.0 - 68.0 - spacing * 2.0 - 2.0).max(60.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        egui::vec2(56.0, 20.0),
+                        egui::Label::new(egui::RichText::new("Bounds:").small()),
                     );
-                }
-            });
+                    ui.add_sized(
+                        egui::vec2(edit_w, 20.0),
+                        egui::TextEdit::singleline(&mut cfg.bounds)
+                            .hint_text("min_x,min_y,max_x,max_y")
+                            .clip_text(true),
+                    );
+                    if ui
+                        .add_sized(egui::vec2(68.0, 20.0), egui::Button::new("Map View").small())
+                        .clicked()
+                    {
+                        cfg.bounds = format!(
+                            "{:.0},{:.0},{:.0},{:.0}",
+                            current_view_bounds_cm[0],
+                            current_view_bounds_cm[1],
+                            current_view_bounds_cm[2],
+                            current_view_bounds_cm[3]
+                        );
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Mesh:").small());
                 ui.selectable_value(&mut cfg.mesh_format, "glb".into(), "GLB");
@@ -1246,23 +1424,26 @@ fn draw_navmesh_studio_tab(
 
     section_card(ui, "Export Open Format", |ui| {
         if !discovered_navmeshes.is_empty() {
+            let row_w = ui.max_rect().width().min(ui.available_width());
+            let spacing = ui.spacing().item_spacing.x;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Detected:").small());
-                egui::ComboBox::from_id_salt("nav_bin_combo")
-                    .width(ui.available_width() - 4.0)
-                    .selected_text(
-                        cfg.export_source_bin
-                            .parent()
-                            .and_then(|p| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("navmesh.bin"),
-                    )
-                    .show_ui(ui, |ui| {
-                        for p in discovered_navmeshes {
-                            let lbl = p.to_string_lossy().to_string();
-                            ui.selectable_value(&mut cfg.export_source_bin, p.clone(), lbl);
-                        }
-                    });
+                ui.add_sized(
+                    egui::vec2(56.0, 20.0),
+                    egui::Label::new(egui::RichText::new("Detected:").small()),
+                );
+                let sel_nav = cfg
+                    .export_source_bin
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("navmesh.bin")
+                    .to_string();
+                truncated_combo(ui, "nav_bin_combo", row_w - 56.0 - spacing, sel_nav, |ui| {
+                    for p in discovered_navmeshes {
+                        let lbl = p.to_string_lossy().to_string();
+                        ui.selectable_value(&mut cfg.export_source_bin, p.clone(), lbl);
+                    }
+                });
             });
         }
         path_row(
@@ -1273,7 +1454,7 @@ fn draw_navmesh_studio_tab(
             BrowseTarget::NavSourceBin,
             BrowseMode::File,
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Format:").small());
             for fmt in [
                 NavExportFormat::Glb,
@@ -1290,42 +1471,64 @@ fn draw_navmesh_studio_tab(
                 }
             }
         });
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Coords:").small());
-            egui::ComboBox::from_id_salt("nav_coords_combo")
-                .width(ui.available_width() - 4.0)
-                .selected_text(cfg.export_coords.label())
-                .show_ui(ui, |ui| {
-                    for c in [
-                        NavCoordChoice::GltfMeters,
-                        NavCoordChoice::UeMeters,
-                        NavCoordChoice::UeCm,
-                    ] {
-                        ui.selectable_value(&mut cfg.export_coords, c, c.label());
-                    }
-                });
-        });
-        ui.horizontal(|ui| {
+        {
+            let row_w = ui.max_rect().width().min(ui.available_width());
+            let spacing = ui.spacing().item_spacing.x;
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(56.0, 20.0),
+                    egui::Label::new(egui::RichText::new("Coords:").small()),
+                );
+                truncated_combo(
+                    ui,
+                    "nav_coords_combo",
+                    row_w - 56.0 - spacing,
+                    cfg.export_coords.label(),
+                    |ui| {
+                        for c in [
+                            NavCoordChoice::GltfMeters,
+                            NavCoordChoice::UeMeters,
+                            NavCoordChoice::UeCm,
+                        ] {
+                            ui.selectable_value(&mut cfg.export_coords, c, c.label());
+                        }
+                    },
+                );
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut cfg.exclude_ocean, "No Ocean (--no-ocean)");
             ui.checkbox(&mut cfg.include_portals, "Portals");
         });
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Bounds:").small());
-            ui.add(
-                egui::TextEdit::singleline(&mut cfg.bounds)
-                    .hint_text("min_x,min_y,max_x,max_y")
-                    .desired_width(155.0),
-            );
-            if ui.small_button("Map View").clicked() {
-                cfg.bounds = format!(
-                    "{:.0},{:.0},{:.0},{:.0}",
-                    current_view_bounds_cm[0],
-                    current_view_bounds_cm[1],
-                    current_view_bounds_cm[2],
-                    current_view_bounds_cm[3]
+        {
+            let row_w = ui.max_rect().width().min(ui.available_width());
+            let spacing = ui.spacing().item_spacing.x;
+            let edit_w = (row_w - 56.0 - 68.0 - spacing * 2.0 - 2.0).max(60.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(56.0, 20.0),
+                    egui::Label::new(egui::RichText::new("Bounds:").small()),
                 );
-            }
-        });
+                ui.add_sized(
+                    egui::vec2(edit_w, 20.0),
+                    egui::TextEdit::singleline(&mut cfg.bounds)
+                        .hint_text("min_x,min_y,max_x,max_y")
+                        .clip_text(true),
+                );
+                if ui
+                    .add_sized(egui::vec2(68.0, 20.0), egui::Button::new("Map View").small())
+                    .clicked()
+                {
+                    cfg.bounds = format!(
+                        "{:.0},{:.0},{:.0},{:.0}",
+                        current_view_bounds_cm[0],
+                        current_view_bounds_cm[1],
+                        current_view_bounds_cm[2],
+                        current_view_bounds_cm[3]
+                    );
+                }
+            });
+        }
         path_row(
             ui,
             "Out File:",

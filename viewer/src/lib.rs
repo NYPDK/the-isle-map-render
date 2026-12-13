@@ -297,6 +297,7 @@ struct StudioApp {
     // Studio UI state
     show_hud: bool,
     inspector_open: bool,
+    inspector_width: f32,
     active_tab: StudioTab,
     show_grid: bool,
     ruler_mode: bool,
@@ -373,6 +374,7 @@ impl StudioApp {
             keys_held: HashSet::new(),
             show_hud: true,
             inspector_open: true,
+            inspector_width: INSPECTOR_WIDTH,
             active_tab: initial_tab,
             show_grid: false,
             ruler_mode: false,
@@ -1079,8 +1081,8 @@ impl StudioApp {
 
         let tile_span =
             self.source.tile_size as f64 * self.source.level_scale(target_z) as f64;
-        let sidebar_offset_x = if self.show_hud && self.inspector_open {
-            INSPECTOR_WIDTH
+        let mut sidebar_offset_x = if self.show_hud && self.inspector_open {
+            self.inspector_width
         } else {
             0.0
         };
@@ -1192,9 +1194,9 @@ impl StudioApp {
                 &mut ui_actions,
             );
 
-            // 7. Collapsible Left Studio Inspector (4 tabs)
+            // 7. Collapsible & Resizable Left Studio Inspector (4 tabs)
             if self.inspector_open {
-                draw_left_inspector(
+                let actual_w = draw_left_inspector(
                     ctx,
                     &mut self.active_tab,
                     &self.source,
@@ -1222,6 +1224,8 @@ impl StudioApp {
                     &mut self.file_browser,
                     &mut ui_actions,
                 );
+                self.inspector_width = actual_w;
+                sidebar_offset_x = actual_w;
             } else {
                 // When Inspector is collapsed, show clean floating NavMesh/Route panel if toggled on
                 let pf = glass_panel_frame(ctx);
@@ -1234,7 +1238,9 @@ impl StudioApp {
 
             let panel_frame = glass_panel_frame(ctx);
 
-            // 9. Bottom-left cursor telemetry pill (cleanly offset past open sidebar!)
+            // 9. Bottom-left cursor telemetry pill (cleanly offset past open sidebar & never wraps into a tall narrow box!)
+            let screen_w = ctx.screen_rect().width();
+            let coords_max_w = (screen_w - sidebar_offset_x - 244.0).max(200.0);
             egui::Area::new(egui::Id::new("coords_hud"))
                 .order(egui::Order::Foreground)
                 .fade_in(false)
@@ -1244,6 +1250,7 @@ impl StudioApp {
                 )
                 .show(ctx, |ui| {
                     panel_frame.show(ui, |ui| {
+                        ui.set_max_width(coords_max_w);
                         let gx = (cur_mx / self.source.total_width.max(1) as f64) * 1000.0;
                         let gy = (cur_my / self.source.total_height.max(1) as f64) * 1000.0;
                         let t_x = (cur_mx / tile_span.max(1.0)).floor() as i64;
@@ -1251,16 +1258,28 @@ impl StudioApp {
                         let nav_suffix = cursor_nav_area
                             .map(|a| format!("  |  Nav: {}", area_label(a)))
                             .unwrap_or_default();
-                        ui.label(
-                            egui::RichText::new(format!(
+                        let coords_text = if coords_max_w >= 460.0 {
+                            format!(
                                 "World: ({:+.0}m, {:+.0}m)  |  Grid: ({:.1}, {:.1})  |  Tile z{target_z}: ({t_x},{t_y}){nav_suffix}",
                                 cur_wx_cm * 0.01,
                                 cur_wy_cm * 0.01,
                                 gx,
                                 gy
-                            ))
-                            .small()
-                            .color(egui::Color32::from_rgb(186, 212, 234)),
+                            )
+                        } else {
+                            format!(
+                                "World: ({:+.0}m, {:+.0}m) | z{target_z}: ({t_x},{t_y}){nav_suffix}",
+                                cur_wx_cm * 0.01,
+                                cur_wy_cm * 0.01
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(coords_text)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(186, 212, 234)),
+                            )
+                            .truncate(),
                         );
                         if let Some((msg, ts)) = &self.status_toast {
                             if ts.elapsed().as_secs_f32() < 4.0 {
@@ -2681,8 +2700,8 @@ pub fn render_smoke_screenshots(
     };
     let gpu_devices = vec![
         GpuDeviceInfo {
-            id: "Vulkan:1002:7550:AMD Radeon RX 9070 XT".into(),
-            name: "AMD Radeon RX 9070 XT".into(),
+            id: "Vulkan:1002:7550:AMD Radeon RX 9070 XT (RADV GFX1201)".into(),
+            name: "AMD Radeon RX 9070 XT (RADV GFX1201)".into(),
             backend: "Vulkan".into(),
             is_discrete: true,
             is_igpu: false,
@@ -2690,8 +2709,8 @@ pub fn render_smoke_screenshots(
             recommended: true,
         },
         GpuDeviceInfo {
-            id: "Vulkan:1002:164e:AMD Ryzen 7 7800X3D Radeon Graphics".into(),
-            name: "AMD Ryzen 7 7800X3D Radeon Graphics".into(),
+            id: "Vulkan:1002:164e:AMD Ryzen 7 7800X3D 8-Core Processor (RADV RAPHAEL_MENDOCINO)".into(),
+            name: "AMD Ryzen 7 7800X3D 8-Core Processor (RADV RAPHAEL_MENDOCINO)".into(),
             backend: "Vulkan".into(),
             is_discrete: false,
             is_igpu: true,
@@ -2859,7 +2878,7 @@ pub fn render_smoke_screenshots(
                     spectacle,
                     &mut ui_actions,
                 );
-                draw_left_inspector(
+                let actual_sidebar_w = draw_left_inspector(
                     ctx,
                     &mut active_tab,
                     source,
@@ -2887,8 +2906,8 @@ pub fn render_smoke_screenshots(
                     &mut browser,
                     &mut ui_actions,
                 );
-                spectacle.draw_telemetry_pill(ctx, now, INSPECTOR_WIDTH);
-                spectacle.draw_log_drawer(ctx, INSPECTOR_WIDTH);
+                spectacle.draw_telemetry_pill(ctx, now, actual_sidebar_w);
+                spectacle.draw_log_drawer(ctx, actual_sidebar_w);
 
                 let pf_coords = glass_panel_frame(ctx);
                 egui::Area::new(egui::Id::new("coords_hud"))
@@ -2896,7 +2915,7 @@ pub fn render_smoke_screenshots(
                     .fade_in(false)
                     .anchor(
                         egui::Align2::LEFT_BOTTOM,
-                        egui::vec2(INSPECTOR_WIDTH + 12.0, -12.0),
+                        egui::vec2(actual_sidebar_w + 12.0, -12.0),
                     )
                     .show(ctx, |ui| {
                         pf_coords.show(ui, |ui| {
