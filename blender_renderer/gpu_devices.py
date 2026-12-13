@@ -131,6 +131,7 @@ def probe_cycles_devices() -> list[dict[str, Any]]:
             "type": dtype,
             "is_discrete": discrete,
             "is_integrated": igpu,
+            "is_igpu": igpu,
             "use": False,
             "recommended": False,
         })
@@ -253,6 +254,7 @@ def configure_cycles_device(
             "use": bool(d.use),
             "is_discrete": discrete,
             "is_integrated": igpu,
+            "is_igpu": igpu,
         }
         live_devices.append(rec)
         if d.use:

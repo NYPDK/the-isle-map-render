@@ -215,13 +215,24 @@ def render_tile_grid(args: argparse.Namespace) -> None:
     # 1. Probe and validate Cycles device up front before heavy loading
     reset_blender_scene()
     dev_info = configure_cycles_device(bpy.context.scene, device_spec=args.device, verbose=True)
-    active_id = dev_info["active_devices"][0]["id"] if dev_info["active_devices"] else "CPU"
+    if dev_info["active_devices"]:
+        first_dev = dev_info["active_devices"][0]
+        active_id = first_dev["id"]
+        active_device_name = (
+            f"{first_dev['name']} ({first_dev['type']})"
+            if first_dev["type"] != "CPU"
+            else first_dev["name"]
+        )
+    else:
+        active_id = "CPU"
+        active_device_name = "CPU"
     emit_event(
         {
             "event": "devices",
             "backend": dev_info["backend"],
             "compute_device": dev_info["compute_device"],
             "selected": active_id,
+            "device_name": active_device_name,
             "devices": dev_info["devices"],
         },
         enabled=events_on,
@@ -279,6 +290,7 @@ def render_tile_grid(args: argparse.Namespace) -> None:
                 "max_zoom": max_zoom,
                 "samples": samples,
                 "preset": args.preset,
+                "device_name": active_device_name,
                 "sun_elevation": float(cfg["sun_elevation"]),
                 "sun_azimuth": float(cfg["sun_azimuth"]),
                 "exposure": float(cfg["exposure"]),
@@ -314,12 +326,19 @@ def render_tile_grid(args: argparse.Namespace) -> None:
         saved_blend_once = False
 
         for b_idx, blk in enumerate(blocks, start=1):
-            # Determine which tiles in this block still need rendering (respecting --resume)
+            # Determine which tiles in this block still need rendering (respecting --resume for PNG or JXL)
             pending_tiles: list[tuple[int, int]] = []
             for tx, ty in blk["tiles"]:
                 rel = tile_rel_path(max_zoom, tx, ty)
                 dst = out_dir / rel
-                if args.resume and dst.exists() and dst.stat().st_size > 128:
+                dst_jxl = dst.with_suffix(".jxl")
+                existing_rel: str | None = None
+                if args.resume:
+                    if dst.exists() and dst.stat().st_size > 128:
+                        existing_rel = rel
+                    elif dst_jxl.exists() and dst_jxl.stat().st_size > 128:
+                        existing_rel = rel[:-4] + ".jxl"
+                if existing_rel is not None:
                     completed += 1
                     skipped += 1
                     emit_event(
@@ -328,7 +347,7 @@ def render_tile_grid(args: argparse.Namespace) -> None:
                             "tx": tx,
                             "ty": ty,
                             "zoom": max_zoom,
-                            "path": rel,
+                            "path": existing_rel,
                             "completed": completed,
                             "total": total_tiles,
                             "skipped": True,
