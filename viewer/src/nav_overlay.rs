@@ -92,11 +92,36 @@ impl NavOverlayState {
         }
         let candidates = [
             map_root.join("navmesh.bin"),
-            map_root.join("../gateway_navmesh/navmesh.bin"),
-            PathBuf::from("output/gateway_navmesh/navmesh.bin"),
-            PathBuf::from("../output/gateway_navmesh/navmesh.bin"),
+            map_root.join("..").join("gateway_navmesh").join("navmesh.bin"),
+            PathBuf::from("output").join("gateway_navmesh").join("navmesh.bin"),
+            PathBuf::from("..").join("output").join("gateway_navmesh").join("navmesh.bin"),
         ];
         candidates.into_iter().find(|p| p.is_file())
+    }
+
+    /// Triggers an immediate live reload of a newly built or chosen `navmesh.bin` in background.
+    pub fn reload_navmesh(&mut self, path: PathBuf) {
+        self.path = Some(path.clone());
+        self.active_route = None;
+        self.no_route_found = false;
+        self.pending_job_id = None;
+        self.overview_tex = None;
+        self.start_loading(path);
+    }
+
+    /// Synchronously loads a NavMesh and prepares its overview texture (used for deterministic smoke screenshots).
+    pub fn load_sync(&mut self, ctx: &egui::Context, path: PathBuf) -> bool {
+        let Ok(nav) = NavMesh::load(&path) else {
+            return false;
+        };
+        let nav = Arc::new(nav);
+        self.path = Some(path);
+        self.loading = false;
+        self.load_error = None;
+        self.overview_tex = Some(build_navmesh_overview_texture(ctx, &nav));
+        self.spawn_route_worker(Arc::clone(&nav));
+        self.navmesh = Some(nav);
+        true
     }
 
     fn start_loading(&mut self, path: PathBuf) {
@@ -643,243 +668,255 @@ impl NavOverlayState {
         }
     }
 
-    /// Draws the floating Route Planner & NavMesh Legend panel inside egui.
-    pub fn draw_panel(&mut self, ctx: &egui::Context, panel_frame: egui::Frame) {
+    /// Draws the floating Route Planner & NavMesh Legend panel inside egui (used when Inspector is collapsed).
+    pub fn draw_panel(&mut self, ctx: &egui::Context, panel_frame: egui::Frame, top_y: f32) {
         if !self.show_route_panel && !self.show_navmesh {
             return;
         }
 
         egui::Area::new(egui::Id::new("navmesh_route_panel"))
-            .fixed_pos(egui::pos2(12.0, 92.0))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(egui::pos2(12.0, top_y))
             .show(ctx, |ui| {
                 panel_frame.show(ui, |ui| {
                     ui.set_width(308.0);
-
                     if self.show_navmesh {
-                        ui.horizontal(|ui| {
-                            ui.strong(
-                                egui::RichText::new("NavMesh Overlay (Worst Dino)")
-                                    .color(egui::Color32::from_rgb(130, 238, 162)),
-                            );
-                        });
-                        if let Some(nav) = &self.navmesh {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Slope <= {:.2} deg | R {:.0}cm | H {:.0}cm | Step <= {:.0}cm | No climb",
-                                    nav.header.max_slope_deg,
-                                    nav.header.agent_radius_cm,
-                                    nav.header.agent_height_cm,
-                                    nav.header.max_step_height_cm
-                                ))
-                                .small()
-                                .color(egui::Color32::from_rgb(175, 204, 224)),
-                            );
-                        } else if self.loading {
-                            ui.label(
-                                egui::RichText::new("Loading navmesh.bin...")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(255, 215, 110)),
-                            );
-                        } else if let Some(err) = &self.load_error {
-                            ui.label(
-                                egui::RichText::new(format!("Load error: {err}"))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(255, 120, 120)),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("No navmesh.bin found (pass --navmesh <path>).")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(255, 175, 120)),
-                            );
-                        }
-
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Opacity").small());
-                            ui.add(
-                                egui::Slider::new(&mut self.navmesh_opacity, 0.12..=0.90)
-                                    .show_value(false),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("{:.0}%", self.navmesh_opacity * 100.0))
-                                    .small(),
-                            );
-                        });
-
-                        ui.horizontal_wrapped(|ui| {
-                            legend_chip(ui, egui::Color32::from_rgb(68, 220, 108), "Land");
-                            legend_chip(ui, egui::Color32::from_rgb(62, 232, 238), "Shallow");
-                            legend_chip(ui, egui::Color32::from_rgb(54, 152, 255), "River/Lake");
-                            legend_chip(ui, egui::Color32::from_rgb(36, 102, 210), "Coast");
-                            legend_chip(ui, egui::Color32::from_rgb(208, 132, 255), "Tunnel Route");
-                        });
+                        self.draw_navmesh_section(ui);
                     }
-
                     if self.show_navmesh && self.show_route_panel {
                         ui.separator();
                     }
-
                     if self.show_route_panel {
-                        ui.horizontal(|ui| {
-                            ui.strong(
-                                egui::RichText::new("Point-to-Point Route")
-                                    .color(egui::Color32::from_rgb(255, 218, 125)),
-                            );
-                            if self.pending_job_id.is_some() {
-                                ui.label(
-                                    egui::RichText::new("calculating...")
-                                        .small()
-                                        .color(egui::Color32::from_rgb(130, 215, 255)),
-                                );
-                            }
-                        });
-
-                        // Water preference 3-way selector
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Water:").small());
-                            for mode in [
-                                WaterMode::AvoidWater,
-                                WaterMode::Normal,
-                                WaterMode::FollowWater,
-                            ] {
-                                let label = match mode {
-                                    WaterMode::AvoidWater => "Avoid",
-                                    WaterMode::Normal => "Normal",
-                                    WaterMode::FollowWater => "Follow",
-                                };
-                                let tip = match mode {
-                                    WaterMode::AvoidWater => {
-                                        "Avoid water as much as physically possible; only enter water if unavoidable."
-                                    }
-                                    WaterMode::Normal => "Balanced shortest route across land and water.",
-                                    WaterMode::FollowWater => {
-                                        "Follow rivers, lakes, swamps, and coastlines; only go on land if unavoidable."
-                                    }
-                                };
-                                if ui
-                                    .selectable_label(self.water_mode == mode, label)
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    self.set_water_mode(mode);
-                                }
-                            }
-                        });
-
-                        // Point A / B picking buttons
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let picking_a = self.pick_slot == Some(RoutePickSlot::Start);
-                            let picking_b = self.pick_slot == Some(RoutePickSlot::Goal);
-                            if ui
-                                .selectable_label(picking_a, if picking_a { "Click A..." } else { "Pick A" })
-                                .clicked()
-                            {
-                                self.pick_slot = if picking_a { None } else { Some(RoutePickSlot::Start) };
-                            }
-                            if ui
-                                .selectable_label(picking_b, if picking_b { "Click B..." } else { "Pick B" })
-                                .clicked()
-                            {
-                                self.pick_slot = if picking_b { None } else { Some(RoutePickSlot::Goal) };
-                            }
-                            if ui.button("Swap").clicked() {
-                                self.swap_endpoints();
-                            }
-                            if ui.button("Clear").clicked() {
-                                self.clear_route();
-                            }
-                        });
-
-                        if let Some(slot) = self.pick_slot {
-                            let cue = match slot {
-                                RoutePickSlot::Start => "Left-click anywhere on the map to place Start (A)",
-                                RoutePickSlot::Goal => "Left-click anywhere on the map to place Goal (B)",
-                            };
-                            ui.label(
-                                egui::RichText::new(cue)
-                                    .small()
-                                    .color(egui::Color32::from_rgb(135, 240, 175)),
-                            );
-                        } else if self.start_world.is_none() || self.goal_world.is_none() {
-                            ui.label(
-                                egui::RichText::new("Tip: Shift+Click the map anytime to drop A and B.")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(160, 190, 215)),
-                            );
-                        }
-
-                        // Endpoint coordinate readout
-                        if let Some(a) = self.start_world {
-                            ui.label(
-                                egui::RichText::new(format!("A: ({:+.0} m, {:+.0} m)", a[0] * 0.01, a[1] * 0.01))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(120, 232, 162)),
-                            );
-                        }
-                        if let Some(b) = self.goal_world {
-                            ui.label(
-                                egui::RichText::new(format!("B: ({:+.0} m, {:+.0} m)", b[0] * 0.01, b[1] * 0.01))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(252, 140, 140)),
-                            );
-                        }
-
-                        // Route metrics summary
-                        if let Some(r) = &self.active_route {
-                            ui.separator();
-                            let total_m = r.total_distance_cm * 0.01;
-                            let dist_str = if total_m >= 1000.0 {
-                                format!("{:.2} km", total_m * 0.001)
-                            } else {
-                                format!("{:.0} m", total_m)
-                            };
-                            let land_pct = 100.0 * (1.0 - r.water_fraction());
-                            let water_pct = 100.0 * r.water_fraction();
-                            let land_m = r.land_distance_cm * 0.01;
-                            let water_m = r.water_distance_cm() * 0.01;
-
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Distance: {dist_str}   (+{:.0}m / -{:.0}m)   [{:.0} ms]",
-                                    r.elevation_gain_cm * 0.01,
-                                    r.elevation_loss_cm * 0.01,
-                                    r.compute_ms
-                                ))
-                                .color(egui::Color32::from_rgb(245, 245, 250)),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Land: {:.0} m ({:.1}%)  |  Water: {:.0} m ({:.1}%)",
-                                    land_m, land_pct, water_m, water_pct
-                                ))
-                                .small()
-                                .color(egui::Color32::from_rgb(175, 222, 248)),
-                            );
-                            if water_m > 0.5 {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "  Shallow {:.0}m | River/Lake {:.0}m | Ocean {:.0}m",
-                                        r.shallow_water_distance_cm * 0.01,
-                                        r.deep_water_distance_cm * 0.01,
-                                        r.ocean_distance_cm * 0.01
-                                    ))
-                                    .small()
-                                    .color(egui::Color32::from_rgb(130, 200, 240)),
-                                );
-                            }
-                        } else if self.no_route_found {
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("No walkable route between A and B.")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(255, 125, 115)),
-                            );
-                        }
+                        self.draw_route_section(ui);
                     }
                 });
             });
+    }
+
+    /// Embedded NavMesh section for the Studio Inspector Map & Nav tab.
+    pub fn draw_navmesh_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.show_navmesh, "");
+            ui.strong(
+                egui::RichText::new("NavMesh Overlay (Worst Dino)")
+                    .color(egui::Color32::from_rgb(130, 238, 162)),
+            );
+        });
+        if let Some(nav) = &self.navmesh {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} polys | Slope <= {:.2} deg | R {:.0}cm | H {:.0}cm",
+                    nav.polys.len(),
+                    nav.header.max_slope_deg,
+                    nav.header.agent_radius_cm,
+                    nav.header.agent_height_cm,
+                ))
+                .small()
+                .color(egui::Color32::from_rgb(175, 204, 224)),
+            );
+        } else if self.loading {
+            ui.label(
+                egui::RichText::new("Loading navmesh.bin...")
+                    .small()
+                    .color(egui::Color32::from_rgb(255, 215, 110)),
+            );
+        } else if let Some(err) = &self.load_error {
+            ui.label(
+                egui::RichText::new(format!("Load error: {err}"))
+                    .small()
+                    .color(egui::Color32::from_rgb(255, 120, 120)),
+            );
+        } else {
+            ui.label(
+                egui::RichText::new("No navmesh.bin loaded (build in NavMesh Studio tab).")
+                    .small()
+                    .color(egui::Color32::from_rgb(255, 175, 120)),
+            );
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Opacity").small());
+            ui.add(
+                egui::Slider::new(&mut self.navmesh_opacity, 0.12..=0.90).show_value(false),
+            );
+            ui.label(
+                egui::RichText::new(format!("{:.0}%", self.navmesh_opacity * 100.0)).small(),
+            );
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            legend_chip(ui, egui::Color32::from_rgb(68, 220, 108), "Land");
+            legend_chip(ui, egui::Color32::from_rgb(62, 232, 238), "Shallow");
+            legend_chip(ui, egui::Color32::from_rgb(54, 152, 255), "River/Lake");
+            legend_chip(ui, egui::Color32::from_rgb(36, 102, 210), "Coast");
+            legend_chip(ui, egui::Color32::from_rgb(208, 132, 255), "Tunnel");
+        });
+    }
+
+    /// Embedded Point-to-Point Route Planner section for the Studio Inspector Map & Nav tab.
+    pub fn draw_route_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong(
+                egui::RichText::new("Point-to-Point Route")
+                    .color(egui::Color32::from_rgb(255, 218, 125)),
+            );
+            if self.pending_job_id.is_some() {
+                ui.label(
+                    egui::RichText::new("calculating...")
+                        .small()
+                        .color(egui::Color32::from_rgb(130, 215, 255)),
+                );
+            }
+        });
+
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Water:").small());
+            for mode in [
+                WaterMode::AvoidWater,
+                WaterMode::Normal,
+                WaterMode::FollowWater,
+            ] {
+                let label = match mode {
+                    WaterMode::AvoidWater => "Avoid",
+                    WaterMode::Normal => "Normal",
+                    WaterMode::FollowWater => "Follow",
+                };
+                let tip = match mode {
+                    WaterMode::AvoidWater => {
+                        "Avoid water as much as physically possible; only enter water if unavoidable."
+                    }
+                    WaterMode::Normal => "Balanced shortest route across land and water.",
+                    WaterMode::FollowWater => {
+                        "Follow rivers, lakes, swamps, and coastlines; only go on land if unavoidable."
+                    }
+                };
+                if ui
+                    .selectable_label(self.water_mode == mode, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.set_water_mode(mode);
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let picking_a = self.pick_slot == Some(RoutePickSlot::Start);
+            let picking_b = self.pick_slot == Some(RoutePickSlot::Goal);
+            if ui
+                .selectable_label(picking_a, if picking_a { "Click A..." } else { "Pick A" })
+                .clicked()
+            {
+                self.pick_slot = if picking_a {
+                    None
+                } else {
+                    Some(RoutePickSlot::Start)
+                };
+            }
+            if ui
+                .selectable_label(picking_b, if picking_b { "Click B..." } else { "Pick B" })
+                .clicked()
+            {
+                self.pick_slot = if picking_b {
+                    None
+                } else {
+                    Some(RoutePickSlot::Goal)
+                };
+            }
+            if ui.button("Swap").clicked() {
+                self.swap_endpoints();
+            }
+            if ui.button("Clear").clicked() {
+                self.clear_route();
+            }
+        });
+
+        if let Some(slot) = self.pick_slot {
+            let cue = match slot {
+                RoutePickSlot::Start => "Left-click anywhere on the map to place Start (A)",
+                RoutePickSlot::Goal => "Left-click anywhere on the map to place Goal (B)",
+            };
+            ui.label(
+                egui::RichText::new(cue)
+                    .small()
+                    .color(egui::Color32::from_rgb(135, 240, 175)),
+            );
+        } else if self.start_world.is_none() || self.goal_world.is_none() {
+            ui.label(
+                egui::RichText::new("Tip: Shift+Click the map anytime to drop A and B.")
+                    .small()
+                    .color(egui::Color32::from_rgb(160, 190, 215)),
+            );
+        }
+
+        if let Some(a) = self.start_world {
+            ui.label(
+                egui::RichText::new(format!("A: ({:+.0} m, {:+.0} m)", a[0] * 0.01, a[1] * 0.01))
+                    .small()
+                    .color(egui::Color32::from_rgb(120, 232, 162)),
+            );
+        }
+        if let Some(b) = self.goal_world {
+            ui.label(
+                egui::RichText::new(format!("B: ({:+.0} m, {:+.0} m)", b[0] * 0.01, b[1] * 0.01))
+                    .small()
+                    .color(egui::Color32::from_rgb(252, 140, 140)),
+            );
+        }
+
+        if let Some(r) = &self.active_route {
+            ui.separator();
+            let total_m = r.total_distance_cm * 0.01;
+            let dist_str = if total_m >= 1000.0 {
+                format!("{:.2} km", total_m * 0.001)
+            } else {
+                format!("{:.0} m", total_m)
+            };
+            let land_pct = 100.0 * (1.0 - r.water_fraction());
+            let water_pct = 100.0 * r.water_fraction();
+            let land_m = r.land_distance_cm * 0.01;
+            let water_m = r.water_distance_cm() * 0.01;
+
+            ui.label(
+                egui::RichText::new(format!(
+                    "Distance: {dist_str}  (+{:.0}m / -{:.0}m)  [{:.0} ms]",
+                    r.elevation_gain_cm * 0.01,
+                    r.elevation_loss_cm * 0.01,
+                    r.compute_ms
+                ))
+                .color(egui::Color32::from_rgb(245, 245, 250)),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "Land: {:.0} m ({:.1}%)  |  Water: {:.0} m ({:.1}%)",
+                    land_m, land_pct, water_m, water_pct
+                ))
+                .small()
+                .color(egui::Color32::from_rgb(175, 222, 248)),
+            );
+            if water_m > 0.5 {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "  Shallow {:.0}m | River/Lake {:.0}m | Ocean {:.0}m",
+                        r.shallow_water_distance_cm * 0.01,
+                        r.deep_water_distance_cm * 0.01,
+                        r.ocean_distance_cm * 0.01
+                    ))
+                    .small()
+                    .color(egui::Color32::from_rgb(130, 200, 240)),
+                );
+            }
+        } else if self.no_route_found {
+            ui.separator();
+            ui.label(
+                egui::RichText::new("No walkable route between A and B.")
+                    .small()
+                    .color(egui::Color32::from_rgb(255, 125, 115)),
+            );
+        }
     }
 }
 

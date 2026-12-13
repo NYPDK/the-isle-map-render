@@ -2,6 +2,19 @@
 name = "isle-map-viewer"
 version = "0.1.0"
 edition = "2024"
+default-run = "isle-map-studio"
+
+[lib]
+name = "isle_map_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "isle-map-studio"
+path = "src/main.rs"
+
+[[bin]]
+name = "isle-map-viewer"
+path = "src/bin/isle-map-viewer.rs"
 
 [dependencies]
 anyhow = "1"
@@ -12,9 +25,11 @@ egui = "0.31"
 egui-wgpu = { version = "0.31", features = ["winit"] }
 egui-winit = "0.31"
 isle-navmesh = { path = "../navmesh" }
+jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", "parallel"] }
 jxl-oxide = "0.11"
 png = "0.17"
 pollster = "0.4"
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wgpu = "24"

@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyramidLevelMeta {
     pub z: u32,
     pub grid: u32,
@@ -10,7 +10,7 @@ pub struct PyramidLevelMeta {
     pub cm_per_pixel: f32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyramidManifest {
     pub map_path: String,
     pub grid: u32,
@@ -25,6 +25,7 @@ pub struct PyramidManifest {
     pub world_max: [f32; 2],
     #[serde(default)]
     pub total_bytes: u64,
+    #[serde(default)]
     pub levels: Vec<PyramidLevelMeta>,
 }
 
@@ -65,16 +66,16 @@ pub struct Landmark {
 }
 
 pub const GATEWAY_LANDMARKS: &[Landmark] = &[
-    Landmark { name: "Full Island",    u: 0.500, v: 0.500, view_meters: 12200.0 },
-    Landmark { name: "Volcano",        u: 0.720, v: 0.275, view_meters: 1100.0 },
-    Landmark { name: "Dome",           u: 0.468, v: 0.592, view_meters: 1150.0 },
-    Landmark { name: "Dockyard",       u: 0.915, v: 0.272, view_meters: 850.0 },
-    Landmark { name: "NW Island",      u: 0.290, v: 0.195, view_meters: 1600.0 },
-    Landmark { name: "Dam",            u: 0.558, v: 0.278, view_meters: 1100.0 },
-    Landmark { name: "Waterfalls",     u: 0.785, v: 0.362, view_meters: 950.0 },
-    Landmark { name: "Highlands",      u: 0.440, v: 0.375, view_meters: 1800.0 },
-    Landmark { name: "South Delta",    u: 0.465, v: 0.785, view_meters: 1900.0 },
-    Landmark { name: "SW Compound",    u: 0.205, v: 0.745, view_meters: 1200.0 },
+    Landmark { name: "Full Island", u: 0.500, v: 0.500, view_meters: 12200.0 },
+    Landmark { name: "Volcano", u: 0.720, v: 0.275, view_meters: 1100.0 },
+    Landmark { name: "Dome", u: 0.468, v: 0.592, view_meters: 1150.0 },
+    Landmark { name: "Dockyard", u: 0.915, v: 0.272, view_meters: 850.0 },
+    Landmark { name: "NW Island", u: 0.290, v: 0.195, view_meters: 1600.0 },
+    Landmark { name: "Dam", u: 0.558, v: 0.278, view_meters: 1100.0 },
+    Landmark { name: "Waterfalls", u: 0.785, v: 0.362, view_meters: 950.0 },
+    Landmark { name: "Highlands", u: 0.440, v: 0.375, view_meters: 1800.0 },
+    Landmark { name: "South Delta", u: 0.465, v: 0.785, view_meters: 1900.0 },
+    Landmark { name: "SW Compound", u: 0.205, v: 0.745, view_meters: 1200.0 },
 ];
 
 #[derive(Debug, Clone)]
@@ -93,9 +94,65 @@ pub struct MapSource {
     pub world_max: [f32; 2],
     pub total_bytes: u64,
     pub single_file: Option<PathBuf>,
+    /// True when attached to a live Cycles render session or fresh blueprint canvas
+    pub is_live_blueprint: bool,
 }
 
 impl MapSource {
+    /// Creates a live blueprint map source for an active Cycles render output directory
+    /// (works even before any tiles or pyramid_manifest.json exist on disk).
+    pub fn blueprint_live(
+        root: PathBuf,
+        map_name: impl Into<String>,
+        grid: u32,
+        tile_size: u32,
+        format: impl Into<String>,
+        world_min: [f32; 2],
+        world_max: [f32; 2],
+    ) -> Self {
+        let grid = grid.max(1);
+        let tile_size = tile_size.max(64);
+        let max_zoom = if grid <= 1 {
+            0
+        } else {
+            (grid as f64).log2().ceil() as u32
+        };
+        let total_width = grid * tile_size;
+        let total_height = grid * tile_size;
+        let span_cm = (world_max[0] - world_min[0]).abs().max(1.0);
+        let cm_per_pixel = span_cm / total_width.max(1) as f32;
+        Self {
+            root,
+            layout: MapLayout::Pyramid,
+            map_name: map_name.into(),
+            grid,
+            tile_size,
+            max_zoom,
+            total_width,
+            total_height,
+            cm_per_pixel,
+            format: format.into(),
+            world_min,
+            world_max,
+            total_bytes: 0,
+            single_file: None,
+            is_live_blueprint: true,
+        }
+    }
+
+    /// Empty Gateway blueprint canvas used if no rendered map exists on disk yet at startup.
+    pub fn empty_gateway(root: PathBuf) -> Self {
+        Self::blueprint_live(
+            root,
+            "Gateway (Blueprint)",
+            16,
+            1024,
+            "png",
+            [-609_600.0, -609_600.0],
+            [609_600.0, 609_600.0],
+        )
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         if p.is_file() {
@@ -127,6 +184,7 @@ impl MapSource {
                 world_max: [609_600.0, 609_600.0],
                 total_bytes: sz,
                 single_file: Some(p.to_path_buf()),
+                is_live_blueprint: false,
             });
         }
 
@@ -138,7 +196,7 @@ impl MapSource {
             )?;
             let name = mf
                 .map_path
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or("Gateway")
                 .trim_end_matches(".umap")
@@ -158,6 +216,7 @@ impl MapSource {
                 world_max: mf.world_max,
                 total_bytes: mf.total_bytes,
                 single_file: None,
+                is_live_blueprint: false,
             });
         }
 
@@ -169,7 +228,7 @@ impl MapSource {
             )?;
             let name = mf
                 .map_path
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or("Gateway")
                 .trim_end_matches(".umap")
@@ -189,10 +248,11 @@ impl MapSource {
                 world_max: mf.world_max,
                 total_bytes: mf.total_bytes,
                 single_file: None,
+                is_live_blueprint: false,
             });
         }
 
-        // Fallback: check preview_4096.png or overview.png in directory
+        // Fallback: check overview.png or preview PNGs in directory
         for candidate in ["overview.png", "preview_4096.png", "preview_2048.png"] {
             let cp = p.join(candidate);
             if cp.exists() {
@@ -209,7 +269,7 @@ impl MapSource {
     pub fn level_grid(&self, z: u32) -> u32 {
         match self.layout {
             MapLayout::Pyramid => {
-                let scale = 1u32 << (self.max_zoom - z);
+                let scale = 1u32 << self.max_zoom.saturating_sub(z);
                 (self.grid + scale - 1) / scale
             }
             MapLayout::FlatGrid => self.grid,
@@ -219,19 +279,35 @@ impl MapSource {
 
     pub fn level_scale(&self, z: u32) -> u32 {
         match self.layout {
-            MapLayout::Pyramid => 1u32 << (self.max_zoom - z),
+            MapLayout::Pyramid => 1u32 << self.max_zoom.saturating_sub(z),
             MapLayout::FlatGrid | MapLayout::SingleImage => 1,
         }
     }
 
     pub fn tile_path(&self, z: u32, tx: u32, ty: u32) -> PathBuf {
         match self.layout {
-            MapLayout::Pyramid => self
-                .root
-                .join("tiles")
-                .join(format!("z{z}"))
-                .join(format!("{ty:03}"))
-                .join(format!("{tx:03}.{}", self.format)),
+            MapLayout::Pyramid => {
+                let dir = self
+                    .root
+                    .join("tiles")
+                    .join(format!("z{z}"))
+                    .join(format!("{ty:03}"));
+                let primary = dir.join(format!("{tx:03}.{}", self.format));
+                if primary.is_file() {
+                    return primary;
+                }
+                // Live-render fallback: Blender writes PNG before background JXL encode finishes
+                let alt_ext = if self.format.eq_ignore_ascii_case("jxl") {
+                    "png"
+                } else {
+                    "jxl"
+                };
+                let alt = dir.join(format!("{tx:03}.{alt_ext}"));
+                if alt.is_file() {
+                    return alt;
+                }
+                primary
+            }
             MapLayout::FlatGrid => self
                 .root
                 .join("tiles")
@@ -242,12 +318,12 @@ impl MapSource {
 
     pub fn overview_path(&self) -> Option<PathBuf> {
         let ov = self.root.join("overview.png");
-        if ov.exists() {
+        if ov.is_file() {
             return Some(ov);
         }
         if self.layout == MapLayout::Pyramid {
             let z0 = self.tile_path(0, 0, 0);
-            if z0.exists() {
+            if z0.is_file() {
                 return Some(z0);
             }
         }
@@ -256,9 +332,11 @@ impl MapSource {
 
     pub fn map_px_to_world_cm(&self, px: f64, py: f64) -> (f64, f64) {
         let wx = self.world_min[0] as f64
-            + (px / self.total_width as f64) * (self.world_max[0] - self.world_min[0]) as f64;
+            + (px / self.total_width.max(1) as f64)
+                * (self.world_max[0] - self.world_min[0]) as f64;
         let wy = self.world_min[1] as f64
-            + (py / self.total_height as f64) * (self.world_max[1] - self.world_min[1]) as f64;
+            + (py / self.total_height.max(1) as f64)
+                * (self.world_max[1] - self.world_min[1]) as f64;
         (wx, wy)
     }
 
@@ -273,6 +351,29 @@ impl MapSource {
     pub fn world_span_meters(&self) -> f64 {
         (self.world_max[0] - self.world_min[0]) as f64 * 0.01
     }
+}
+
+/// Reads WorldMin/WorldMax XY bounds from an extracted scene's `manifest.json` if available.
+pub fn read_scene_world_bounds(scene_dir: &Path) -> Option<([f32; 2], [f32; 2], String)> {
+    let mf_path = scene_dir.join("manifest.json");
+    let raw = std::fs::read_to_string(mf_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let wmin = val.get("WorldMin")?.as_array()?;
+    let wmax = val.get("WorldMax")?.as_array()?;
+    if wmin.len() < 2 || wmax.len() < 2 {
+        return None;
+    }
+    let x0 = wmin[0].as_f64()? as f32;
+    let y0 = wmin[1].as_f64()? as f32;
+    let x1 = wmax[0].as_f64()? as f32;
+    let y1 = wmax[1].as_f64()? as f32;
+    let span = (x1 - x0).max(y1 - y0);
+    let map_path = val
+        .get("MapPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Gateway")
+        .to_string();
+    Some(([x0, y0], [x0 + span, y0 + span], map_path))
 }
 
 fn probe_image_dims(path: &Path) -> Result<(u32, u32)> {
@@ -294,7 +395,7 @@ fn probe_image_dims(path: &Path) -> Result<(u32, u32)> {
     Ok((img.width(), img.height()))
 }
 
-/// Pure-Rust decode of a JXL or PNG image directly into tightly packed RGBA8 for instant wgpu upload!
+/// Pure-Rust decode of a JXL or PNG image directly into tightly packed RGBA8 for instant wgpu upload.
 pub fn decode_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let ext = path
         .extension()
@@ -324,6 +425,13 @@ pub fn decode_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
                 let mut out = Vec::with_capacity((w * h * 4) as usize);
                 for &g in bytes {
                     out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                for px in bytes.chunks_exact(2) {
+                    out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 out
             }
