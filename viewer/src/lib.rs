@@ -268,7 +268,7 @@ struct GpuState {
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     minimap_tex: Option<egui::TextureHandle>,
-    backdrop_tex: Option<egui::TextureHandle>,
+    backdrop_gpu: Option<tile_cache::GpuTile>,
 
     cache: TileCache,
 }
@@ -489,7 +489,7 @@ impl StudioApp {
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
         let minimap_tex = load_overview_texture(&self.source, &egui_ctx, "minimap_overview", 384);
-        let backdrop_tex = load_overview_texture(&self.source, &egui_ctx, "live_backdrop", 1024);
+        let backdrop_gpu = load_backdrop_gpu(&self.source, &cache, &device, &queue, 1024);
 
         self.cam = Camera::fit_full(
             self.source.total_width,
@@ -518,7 +518,7 @@ impl StudioApp {
             egui_state,
             egui_renderer,
             minimap_tex,
-            backdrop_tex,
+            backdrop_gpu,
             cache,
         });
         Ok(())
@@ -533,8 +533,12 @@ impl StudioApp {
                 gpu.minimap_tex = Some(mm);
             }
             if !self.source.is_live_blueprint {
-                if let Some(bd) = load_overview_texture(&self.source, &gpu.egui_ctx, "live_backdrop", 1024) {
-                    gpu.backdrop_tex = Some(bd);
+                if let Some(bd) =
+                    load_backdrop_gpu(&self.source, &gpu.cache, &gpu.device, &gpu.queue, 1024)
+                {
+                    if let Some(old) = gpu.backdrop_gpu.replace(bd) {
+                        old.texture.destroy();
+                    }
                 }
             }
             gpu.window.set_title(&format!(
@@ -751,9 +755,8 @@ impl StudioApp {
                             }
                         }
                         LiveSpectacleAction::RenderFinished { .. } => {
-                            if self.cycles_cfg.auto_build_pyramid {
-                                trigger_auto_pyramid = true;
-                            }
+                            // Wait for ProcessExited (after stdout + background JXL workers join)
+                            // before starting the native pyramid builder so zero race can occur!
                         }
                         LiveSpectacleAction::None => {}
                     }
@@ -1003,8 +1006,17 @@ impl StudioApp {
             now,
         );
 
-        for (i, cmd) in draw_cmds.iter().enumerate() {
-            let offset = (i as u64) * (gpu.uni_stride as u64);
+        let show_backdrop = self.source.is_live_blueprint && gpu.backdrop_gpu.is_some();
+        let slot_base = if show_backdrop { 1usize } else { 0usize };
+        if show_backdrop {
+            let bd_uni = compute_full_map_uniform(&self.source, &self.cam, 0.24, win_w as f64, win_h as f64);
+            gpu.queue
+                .write_buffer(&gpu.tile_uni_buf, 0, bytemuck::bytes_of(&bd_uni));
+        }
+
+        let max_tile_cmds = MAX_DRAW_SLOTS.saturating_sub(slot_base);
+        for (i, cmd) in draw_cmds.iter().take(max_tile_cmds).enumerate() {
+            let offset = ((slot_base + i) as u64) * (gpu.uni_stride as u64);
             gpu.queue
                 .write_buffer(&gpu.tile_uni_buf, offset, bytemuck::bytes_of(&cmd.uni));
         }
@@ -1067,33 +1079,6 @@ impl StudioApp {
         };
 
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
-            // Optional subtle reference backdrop under blueprint live render when no tiles cover yet
-            if self.source.is_live_blueprint {
-                if let Some(bd) = &gpu.backdrop_tex {
-                    let painter = ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Background,
-                        egui::Id::new("live_backdrop_layer"),
-                    ));
-                    let (sx0, sy0) = self.cam.map_to_screen(0.0, 0.0, win_w as f64, win_h as f64);
-                    let (sx1, sy1) = self.cam.map_to_screen(
-                        self.source.total_width as f64,
-                        self.source.total_height as f64,
-                        win_w as f64,
-                        win_h as f64,
-                    );
-                    let rect = egui::Rect::from_min_max(
-                        egui::pos2(sx0 as f32 / scale_factor, sy0 as f32 / scale_factor),
-                        egui::pos2(sx1 as f32 / scale_factor, sy1 as f32 / scale_factor),
-                    );
-                    painter.image(
-                        bd.id(),
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::from_rgba_unmultiplied(150, 195, 230, 52),
-                    );
-                }
-            }
-
             // 1. NavMesh overlay
             if self.nav.show_navmesh {
                 let painter = ctx.layer_painter(egui::LayerId::background());
@@ -1395,9 +1380,16 @@ impl StudioApp {
             });
 
             pass.set_pipeline(&gpu.tile_pipe);
-            for (i, cmd) in draw_cmds.iter().enumerate() {
+            if show_backdrop {
+                if let Some(bd) = &gpu.backdrop_gpu {
+                    pass.set_bind_group(0, &gpu.tile_uni_bg, &[0]);
+                    pass.set_bind_group(1, &bd.bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+            for (i, cmd) in draw_cmds.iter().take(max_tile_cmds).enumerate() {
                 if let Some(tile) = gpu.cache.get(cmd.key) {
-                    let dyn_off = (i as u32) * gpu.uni_stride;
+                    let dyn_off = ((slot_base + i) as u32) * gpu.uni_stride;
                     pass.set_bind_group(0, &gpu.tile_uni_bg, &[dyn_off]);
                     pass.set_bind_group(1, &tile.bind_group, &[]);
                     pass.draw(0..6, 0..1);
@@ -2056,12 +2048,7 @@ fn create_tile_pipeline(
     (tile_pipe, tile_uni_buf, tile_uni_bg, uni_stride)
 }
 
-fn load_overview_texture(
-    source: &MapSource,
-    ctx: &egui::Context,
-    name: &str,
-    dst: usize,
-) -> Option<egui::TextureHandle> {
+fn load_overview_rgba(source: &MapSource, dst: usize) -> Option<Vec<u8>> {
     let ov_path = source.overview_path()?;
     let (w, h, rgba) = decode_rgba8(&ov_path).ok()?;
     let (sw, sh, src_rgba) = if source.layout == MapLayout::Pyramid
@@ -2095,8 +2082,54 @@ fn load_overview_texture(
             thumb[d..d + 4].copy_from_slice(&src_rgba[s..s + 4]);
         }
     }
+    Some(thumb)
+}
+
+fn load_overview_texture(
+    source: &MapSource,
+    ctx: &egui::Context,
+    name: &str,
+    dst: usize,
+) -> Option<egui::TextureHandle> {
+    let thumb = load_overview_rgba(source, dst)?;
     let img = egui::ColorImage::from_rgba_unmultiplied([dst, dst], &thumb);
     Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR))
+}
+
+fn load_backdrop_gpu(
+    source: &MapSource,
+    cache: &TileCache,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    dst: usize,
+) -> Option<tile_cache::GpuTile> {
+    let thumb = load_overview_rgba(source, dst)?;
+    Some(cache.create_standalone_tile(device, queue, dst as u32, dst as u32, &thumb))
+}
+
+fn compute_full_map_uniform(
+    source: &MapSource,
+    cam: &Camera,
+    alpha: f32,
+    win_w: f64,
+    win_h: f64,
+) -> TileUniforms {
+    let (sx0, sy0) = cam.map_to_screen(0.0, 0.0, win_w, win_h);
+    let (sx1, sy1) = cam.map_to_screen(
+        source.total_width as f64,
+        source.total_height as f64,
+        win_w,
+        win_h,
+    );
+    let ndc_x0 = (sx0 / win_w * 2.0 - 1.0) as f32;
+    let ndc_y_top = (1.0 - sy0 / win_h * 2.0) as f32;
+    let ndc_w = ((sx1 - sx0) / win_w * 2.0) as f32;
+    let ndc_h = ((sy1 - sy0) / win_h * 2.0) as f32;
+    TileUniforms {
+        ndc_rect: [ndc_x0, ndc_y_top, ndc_w, ndc_h],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        params: [alpha, 0.0, 0.0, 0.0],
+    }
 }
 
 fn compute_target_zoom_for(source: &MapSource, cam_zoom: f64) -> u32 {
@@ -2244,7 +2277,15 @@ fn collect_tile_draw_cmds(
         let ltx1 = ((vis_x1 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
         let lty0 = ((vis_y0 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
         let lty1 = ((vis_y1 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
-        for &(tx, ty) in &spectacle.completed_tiles {
+        let mut live_seen: HashSet<(u32, u32)> = HashSet::new();
+        for &(tx, ty) in spectacle
+            .completed_tiles
+            .iter()
+            .chain(spectacle.skipped_tiles.iter())
+        {
+            if !live_seen.insert((tx, ty)) {
+                continue;
+            }
             if tx < ltx0 || tx > ltx1 || ty < lty0 || ty > lty1 {
                 continue;
             }
@@ -3506,5 +3547,67 @@ mod tests {
             .expect("FollowWater route failed");
         assert!(avoid.water_fraction() <= normal.water_fraction() + 0.01);
         assert!(follow.water_fraction() > 0.70);
+    }
+
+    #[test]
+    fn concurrent_atomic_saves_and_dotnet_root_and_skipped_tiles() {
+        use crate::tools_runner::resolve_dotnet_root_env;
+        use rayon::prelude::*;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "isle_studio_concurrent_atomic_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let dim = 32u32;
+        let rgb = vec![120u8; (dim * dim * 3) as usize];
+        // 8 parallel threads saving to distinct subdirs that all share the same filename stem ("000.png")
+        (0..8u32).into_par_iter().for_each(|i| {
+            let p = tmp.join(format!("row_{i}")).join("000.png");
+            save_rgb8_atomic(&p, &rgb, dim, dim, EncodeOptions::default()).unwrap();
+            assert!(p.is_file());
+        });
+        // And 4 parallel threads saving to the exact same path simultaneously
+        let shared = tmp.join("shared_tile.png");
+        (0..4u32).into_par_iter().for_each(|_| {
+            save_rgb8_atomic(&shared, &rgb, dim, dim, EncodeOptions::default()).unwrap();
+        });
+        assert!(shared.is_file());
+
+        // Verify DOTNET_ROOT resolution helper
+        let fake_dotnet_dir = tmp.join("fake_dotnet");
+        std::fs::create_dir_all(&fake_dotnet_dir).unwrap();
+        let fake_dotnet = fake_dotnet_dir.join("dotnet");
+        std::fs::write(&fake_dotnet, b"").unwrap();
+        assert_eq!(
+            resolve_dotnet_root_env(&fake_dotnet, None),
+            Some(fake_dotnet_dir.clone())
+        );
+        assert_eq!(
+            resolve_dotnet_root_env(Path::new("nonexistent_dotnet"), Some(&fake_dotnet)),
+            Some(fake_dotnet_dir)
+        );
+
+        // Verify skipped_tiles tracking for --resume live zoom-out rendering
+        let mut st = LiveSpectacleState::new();
+        let now = Instant::now();
+        st.begin_session(tmp.clone(), 4, 512, 2, 16, "RX 9070 XT".into());
+        let act = st.apply_event(
+            &CyclesEvent::TileSkipped {
+                tx: 1,
+                ty: 2,
+                zoom: 2,
+                path: Some("tiles/z2/002/001.png".into()),
+                completed: Some(1),
+                total: Some(16),
+            },
+            now,
+        );
+        assert!(matches!(act, LiveSpectacleAction::ReloadTile { z: 2, tx: 1, ty: 2, .. }));
+        assert!(st.skipped_tiles.contains(&(1, 2)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

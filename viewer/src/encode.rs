@@ -3,9 +3,11 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static SRGB_TO_LIN_LUT: OnceLock<[f32; 256]> = OnceLock::new();
 static LIN_TO_SRGB_LUT: OnceLock<[u8; 4096]> = OnceLock::new();
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 pub fn srgb_u8_to_lin(v: u8) -> f32 {
@@ -143,8 +145,9 @@ pub fn save_rgb8_atomic(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("tile");
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{stem}.{}.tmp.{}",
+        ".{stem}.{}.{seq}.tmp.{}",
         std::process::id(),
         opts.format.ext()
     );

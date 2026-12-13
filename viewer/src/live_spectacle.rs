@@ -605,15 +605,9 @@ impl LiveSpectacleState {
         };
 
         // 1. Sleek Blueprint Island Bounds & Tile Grid during live render or empty blueprint mode
+        // (Backdrop itself is drawn in the wgpu pass UNDER tiles so freshly landed tiles are never tinted!)
         if self.active || source.is_live_blueprint {
             let full_rect = tile_rect_screen(0, 0, self.grid.saturating_sub(1), self.grid.saturating_sub(1), self.grid);
-            if source.is_live_blueprint {
-                painter.rect_filled(
-                    full_rect,
-                    0.0,
-                    egui::Color32::from_rgba_unmultiplied(8, 20, 34, 95),
-                );
-            }
             if self.show_blueprint_grid {
                 let g = self.grid.max(1);
                 let cell_px = full_rect.width() / g as f32;

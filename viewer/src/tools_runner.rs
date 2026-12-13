@@ -242,6 +242,13 @@ impl ExtractorRunner {
         let mut cmd = if let Some(bin) = &tools.extractor_bin {
             let mut c = Command::new(bin);
             c.args(&app_args);
+            if std::env::var_os("DOTNET_ROOT").is_none() {
+                if let Some(dotnet_root) =
+                    resolve_dotnet_root_env(&cfg.dotnet_path, tools.dotnet.as_deref())
+                {
+                    c.env("DOTNET_ROOT", dotnet_root);
+                }
+            }
             c
         } else if let Some(csproj) = &tools.extractor_csproj {
             let mut c = Command::new(&cfg.dotnet_path);
@@ -685,6 +692,27 @@ impl NavStudioRunner {
         }
         (changed, reload_path)
     }
+}
+
+pub fn resolve_dotnet_root_env(
+    cfg_dotnet_path: &Path,
+    discovered_dotnet: Option<&Path>,
+) -> Option<PathBuf> {
+    if cfg_dotnet_path.is_file() {
+        if let Some(parent) = cfg_dotnet_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(d) = discovered_dotnet {
+        if let Some(parent) = d.parent() {
+            if !parent.as_os_str().is_empty() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_bounds_opt(s: &str) -> Result<Option<[f32; 4]>> {

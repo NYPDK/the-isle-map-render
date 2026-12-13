@@ -1,7 +1,7 @@
 use crate::discovery::is_likely_igpu;
 use crate::encode::{EncodeOptions, OutputFormat, transcode_png_to_jxl};
 use anyhow::{Context, Result, bail};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, unbounded};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -554,7 +554,6 @@ pub struct CyclesRunner {
     child: Arc<Mutex<Option<Child>>>,
     msg_rx: Option<Receiver<CyclesMsg>>,
     probe_rx: Option<Receiver<ProbeMsg>>,
-    jxl_tx: Option<Sender<(u32, u32, u32, PathBuf)>>,
     pub running: bool,
     pub probing: bool,
     pub cancelled: Arc<std::sync::atomic::AtomicBool>,
@@ -572,7 +571,6 @@ impl CyclesRunner {
             child: Arc::new(Mutex::new(None)),
             msg_rx: None,
             probe_rx: None,
-            jxl_tx: None,
             running: false,
             probing: false,
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -707,14 +705,17 @@ impl CyclesRunner {
         self.msg_rx = Some(rx);
         self.running = true;
 
-        // Optional background pure-Rust JXL transcode workers if user chose JXL output
+        // Optional background pure-Rust JXL transcode workers if user chose JXL output.
+        // The sole sender lives inside `cycles-stdout` so stdout EOF closes the channel cleanly,
+        // and `cycles-wait` joins stdout + stderr + all JXL workers BEFORE sending ProcessExited!
+        let mut jxl_handles: Vec<thread::JoinHandle<()>> = Vec::new();
         let jxl_sender = if cfg.output_format == OutputFormat::Jxl {
             let (jtx, jrx) = unbounded::<(u32, u32, u32, PathBuf)>();
             let enc_opts = cfg.encode_options();
             for wid in 0..2 {
                 let jrx_c = jrx.clone();
                 let msg_tx_c = tx.clone();
-                thread::Builder::new()
+                if let Ok(h) = thread::Builder::new()
                     .name(format!("live-jxl-enc-{wid}"))
                     .spawn(move || {
                         while let Ok((tile_x, tile_y, zoom, png_path)) = jrx_c.recv() {
@@ -735,17 +736,17 @@ impl CyclesRunner {
                             }
                         }
                     })
-                    .ok();
+                {
+                    jxl_handles.push(h);
+                }
             }
-            self.jxl_tx = Some(jtx.clone());
             Some(jtx)
         } else {
-            self.jxl_tx = None;
             None
         };
 
         let out_root = cfg.out_dir.clone();
-        if let Some(out) = stdout {
+        let stdout_handle = if let Some(out) = stdout {
             let tx_out = tx.clone();
             let jxl_tx_out = jxl_sender;
             thread::Builder::new()
@@ -779,11 +780,15 @@ impl CyclesRunner {
                             let _ = tx_out.send(CyclesMsg::LogLine(line));
                         }
                     }
+                    // jxl_tx_out drops here on EOF, signaling all JXL workers to drain and exit
                 })
-                .ok();
-        }
+                .ok()
+        } else {
+            drop(jxl_sender);
+            None
+        };
 
-        if let Some(err) = stderr {
+        let stderr_handle = if let Some(err) = stderr {
             let tx_err = tx.clone();
             thread::Builder::new()
                 .name("cycles-stderr".into())
@@ -795,15 +800,18 @@ impl CyclesRunner {
                         }
                     }
                 })
-                .ok();
-        }
+                .ok()
+        } else {
+            None
+        };
 
-        // Waiter thread to detect clean process exit
+        // Waiter thread joins stdout, stderr, and all JXL workers AFTER child exit before emitting ProcessExited
         let child_arc = Arc::clone(&self.child);
         let cancelled_arc = Arc::clone(&self.cancelled);
         thread::Builder::new()
             .name("cycles-wait".into())
             .spawn(move || {
+                let mut exit_result: Option<(bool, Option<i32>)> = None;
                 loop {
                     let status = {
                         let mut guard = child_arc.lock().unwrap();
@@ -824,28 +832,34 @@ impl CyclesRunner {
                         }
                     };
                     if let Some(res) = status {
-                        let was_cancelled =
-                            cancelled_arc.load(std::sync::atomic::Ordering::SeqCst);
-                        match res {
-                            Ok(st) => {
-                                let _ = tx.send(CyclesMsg::ProcessExited {
-                                    success: st.success(),
-                                    code: st.code(),
-                                    cancelled: was_cancelled,
-                                });
-                            }
-                            Err(_) => {
-                                let _ = tx.send(CyclesMsg::ProcessExited {
-                                    success: false,
-                                    code: None,
-                                    cancelled: was_cancelled,
-                                });
-                            }
-                        }
+                        exit_result = Some(match res {
+                            Ok(st) => (st.success(), st.code()),
+                            Err(_) => (false, None),
+                        });
                         break;
                     }
                     thread::sleep(std::time::Duration::from_millis(80));
                 }
+
+                // Drain stdout/stderr and all background JXL encodes before firing ProcessExited
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                for h in jxl_handles {
+                    let _ = h.join();
+                }
+
+                let was_cancelled =
+                    cancelled_arc.load(std::sync::atomic::Ordering::SeqCst);
+                let (success, code) = exit_result.unwrap_or((false, None));
+                let _ = tx.send(CyclesMsg::ProcessExited {
+                    success,
+                    code,
+                    cancelled: was_cancelled,
+                });
             })
             .ok();
 
@@ -862,7 +876,6 @@ impl CyclesRunner {
             }
             *guard = None;
         }
-        self.jxl_tx = None;
         self.running = false;
     }
 
@@ -884,7 +897,6 @@ impl CyclesRunner {
             while let Ok(m) = rx.try_recv() {
                 if matches!(m, CyclesMsg::ProcessExited { .. }) {
                     self.running = false;
-                    self.jxl_tx = None;
                 }
                 out.push(m);
             }
@@ -923,6 +935,17 @@ pub fn open_project_in_blender(cfg: &CyclesRenderConfig) -> Result<PathBuf> {
     let build_script = cfg.build_project_script.clone();
     let render_script = cfg.render_script.clone();
     let preset = cfg.lighting_preset.cli_name().to_string();
+    let sun_elevation = cfg.sun_elevation;
+    let sun_azimuth = cfg.sun_azimuth;
+    let exposure = cfg.exposure;
+    let samples = cfg.samples.clamp(4, 1024);
+    let tile_size = cfg.tile_size.max(64);
+    let device_id = if cfg.device_id.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        cfg.device_id.trim().to_string()
+    };
+    let grass = cfg.grass;
     let out_blend = blend_path.clone();
 
     thread::Builder::new()
@@ -930,23 +953,39 @@ pub fn open_project_in_blender(cfg: &CyclesRenderConfig) -> Result<PathBuf> {
         .spawn(move || {
             if !out_blend.is_file() {
                 if let Some(bs) = build_script.filter(|p| p.is_file()) {
-                    let _ = Command::new(&blender)
-                        .args([
-                            "-b",
-                            "--factory-startup",
-                            "--python-exit-code",
-                            "1",
-                            "--python",
-                            &bs.to_string_lossy(),
-                            "--",
-                            "--scene",
-                            &scene.to_string_lossy(),
-                            "--out",
-                            &out_blend.to_string_lossy(),
-                            "--preset",
-                            &preset,
-                        ])
-                        .status();
+                    let mut args = vec![
+                        "-b".to_string(),
+                        "--factory-startup".to_string(),
+                        "--python-exit-code".to_string(),
+                        "1".to_string(),
+                        "--python".to_string(),
+                        bs.to_string_lossy().to_string(),
+                        "--".to_string(),
+                        "--scene".to_string(),
+                        scene.to_string_lossy().to_string(),
+                        "--out".to_string(),
+                        out_blend.to_string_lossy().to_string(),
+                        "--preset".to_string(),
+                        preset.clone(),
+                        "--sun-elevation".to_string(),
+                        format!("{sun_elevation:.2}"),
+                        "--sun-azimuth".to_string(),
+                        format!("{sun_azimuth:.2}"),
+                        "--exposure".to_string(),
+                        format!("{exposure:.2}"),
+                        "--samples".to_string(),
+                        samples.to_string(),
+                        "--tile-size".to_string(),
+                        tile_size.to_string(),
+                        "--device".to_string(),
+                        device_id.clone(),
+                    ];
+                    args.push(if grass {
+                        "--grass".to_string()
+                    } else {
+                        "--no-grass".to_string()
+                    });
+                    let _ = Command::new(&blender).args(&args).status();
                 } else if render_script.is_file() {
                     let _ = Command::new(&blender)
                         .args([
@@ -972,6 +1011,8 @@ pub fn open_project_in_blender(cfg: &CyclesRenderConfig) -> Result<PathBuf> {
                             "4",
                             "--preset",
                             &preset,
+                            "--device",
+                            &device_id,
                             "--save-blend",
                             &out_blend.to_string_lossy(),
                         ])

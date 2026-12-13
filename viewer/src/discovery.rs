@@ -212,7 +212,7 @@ pub fn detect_extractor_bin(repo_root: &Path) -> Option<PathBuf> {
             candidates.push(dir.join("extractor").join(exe_name));
         }
     }
-    for tfm in ["net9.0", "net8.0", "net10.0"] {
+    for tfm in ["net10.0", "net9.0", "net8.0"] {
         candidates.push(
             repo_root
                 .join("extractor")
