@@ -62,7 +62,6 @@ vendor/
 extractor/bin/
 extractor/obj/
 target/
-renderer/target/
 viewer/target/
 navmesh/target/
 *.pdb
