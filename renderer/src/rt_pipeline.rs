@@ -1,11 +1,10 @@
-use crate::renderer::{CameraUniforms, GpuInstance, MSAA_SAMPLES, SUBTILE_DIM};
+use crate::renderer::{CameraUniforms, GpuInstance, MSAA_SAMPLES};
 use crate::rt_scene::RtScene;
 use crate::scene::{LandscapeVertex, MeshVertexBin, Scene};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 
 pub const GUARD_PX: u32 = 32;
-pub const GBUF_DIM: u32 = SUBTILE_DIM + 2 * GUARD_PX; // 2112 x 2112 (32px guard band > 30px À-Trous footprint!)
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -16,7 +15,7 @@ pub struct PtUniformsGpu {
     pub sun_color_gi_samples: [f32; 4],
     pub landscape_bounds: [f32; 4],
     pub dims_origin: [i32; 4],
-    pub extra: [f32; 4], // x=ocean_height_cm
+    pub extra: [f32; 4], // ocean height (cm), overcast, first row, unused
 }
 
 #[repr(C)]
@@ -84,6 +83,7 @@ pub struct RtPipelineBundle {
 impl RtPipelineBundle {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        tile_dim: u32,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
@@ -95,20 +95,22 @@ impl RtPipelineBundle {
         shadow_view: &wgpu::TextureView,
         shadow_sampler: &wgpu::Sampler,
         global_h_view: &wgpu::TextureView,
+        coast_view: &wgpu::TextureView,
         clamp_sampler: &wgpu::Sampler,
         ao_depth_view: &wgpu::TextureView,
         mesh_pl: &wgpu::PipelineLayout,
         ls_main_pl: &wgpu::PipelineLayout,
     ) -> Result<Self> {
-        let rt_scene = RtScene::new(device, queue, scene, global_h_view, clamp_sampler)?;
+        let gbuf_dim = tile_dim + 2 * GUARD_PX;
+        let rt_scene = RtScene::new(tile_dim, device, queue, scene, global_h_view, clamp_sampler)?;
 
         // --- 1. Padded 2112x2112 4x MSAA G-Buffer targets ---
         let mk_gbuf = |label: &str| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
-                    width: GBUF_DIM,
-                    height: GBUF_DIM,
+                    width: gbuf_dim,
+                    height: gbuf_dim,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -128,8 +130,8 @@ impl RtPipelineBundle {
         let gbuf_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rt_gbuf_depth_msaa"),
             size: wgpu::Extent3d {
-                width: GBUF_DIM,
-                height: GBUF_DIM,
+                width: gbuf_dim,
+                height: gbuf_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -146,8 +148,8 @@ impl RtPipelineBundle {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
-                    width: GBUF_DIM,
-                    height: GBUF_DIM,
+                    width: gbuf_dim,
+                    height: gbuf_dim,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -200,6 +202,10 @@ impl RtPipelineBundle {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(ao_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(coast_view),
                 },
             ],
         });
@@ -429,7 +435,7 @@ impl RtPipelineBundle {
         // --- 5. Hardware Path-Tracing Compute Pipeline ---
         let pt_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt_pathtrace_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("rt_pathtrace.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::RT_PATHTRACE.into()),
         });
         let pt_io_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt_pt_io_bgl"),
@@ -505,7 +511,7 @@ impl RtPipelineBundle {
         // --- 6. Seamless 4-Pass Edge-Stopping À-Trous Denoiser Pipeline ---
         let dn_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt_denoise_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("rt_denoise.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::RT_DENOISE.into()),
         });
         let dn_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt_dn_bgl"),
@@ -585,7 +591,7 @@ impl RtPipelineBundle {
         // --- 7. Per-MSAA-Sample Physically-Based Composite Pipeline (2048x2048 4x MSAA + Depth Copy) ---
         let comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt_composite_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("rt_composite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::RT_COMPOSITE.into()),
         });
         let comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt_comp_bgl"),
@@ -679,7 +685,7 @@ impl RtPipelineBundle {
         // --- 8. Hardware RT Water & Architectural Glass Pipeline ---
         let rt_water_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt_water_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("rt_water.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::RT_WATER.into()),
         });
         let rt_water_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rt_water_pl"),

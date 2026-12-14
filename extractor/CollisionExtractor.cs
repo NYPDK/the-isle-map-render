@@ -267,6 +267,7 @@ public static class CollisionExtractor
             ctx.IncStat("wp_hlod_cells_skipped", (ulong)hlodSkipped);
             Console.WriteLine($"[Collision] World Partition: {cellPaths.Count:N0} gameplay cells ({hlodSkipped:N0} HLOD skipped).");
 
+            Program.Progress("Collecting water and structures");
             Console.WriteLine("[Collision] Processing PersistentLevel (water bodies, persistent props, volumes)...");
             ctx.ExtractExports(mainExports, isPersistentLevel: true);
 
@@ -280,6 +281,7 @@ public static class CollisionExtractor
 
             for (int i = 0; i < targetCells; i++)
             {
+                Program.Progress("Processing map cells", i, targetCells);
                 var normPath = NormalizeMapPath(cellPaths[i]);
                 try
                 {
@@ -310,6 +312,7 @@ public static class CollisionExtractor
                 }
             }
 
+            Program.Progress("Saving scene data", step: 3);
             ctx.IncStat("wp_cells_processed", (ulong)cellsProcessed);
             ctx.IncStat("wp_cells_failed", (ulong)cellsFailed);
             ctx.FinalizeFiles(mapPath, sw.Elapsed);

@@ -694,45 +694,22 @@ impl NavOverlayState {
             });
     }
 
-    /// Embedded NavMesh section for the Studio Inspector Map & Nav tab.
+    /// Walkable areas in the Explore panel.
     pub fn draw_navmesh_section(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.show_navmesh, "");
-            ui.strong(
-                egui::RichText::new("NavMesh Overlay (Worst Dino)")
-                    .color(egui::Color32::from_rgb(130, 238, 162)),
-            );
-        });
-        if let Some(nav) = &self.navmesh {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} polys | Slope <= {:.2} deg | R {:.0}cm | H {:.0}cm",
-                    nav.polys.len(),
-                    nav.header.max_slope_deg,
-                    nav.header.agent_radius_cm,
-                    nav.header.agent_height_cm,
-                ))
-                .small()
-                .color(egui::Color32::from_rgb(175, 204, 224)),
-            );
-        } else if self.loading {
-            ui.label(
-                egui::RichText::new("Loading navmesh.bin...")
-                    .small()
-                    .color(egui::Color32::from_rgb(255, 215, 110)),
-            );
+        ui.checkbox(&mut self.show_navmesh, "Show walkable areas")
+            .on_hover_text("Toggle the navigation mesh (N)");
+        if !self.show_navmesh && !self.show_route_panel {
+            return;
+        }
+        if self.loading {
+            ui.small("Loading navigation mesh...");
         } else if let Some(err) = &self.load_error {
-            ui.label(
-                egui::RichText::new(format!("Load error: {err}"))
-                    .small()
-                    .color(egui::Color32::from_rgb(255, 120, 120)),
-            );
-        } else {
-            ui.label(
-                egui::RichText::new("No navmesh.bin loaded (build in NavMesh Studio tab).")
-                    .small()
-                    .color(egui::Color32::from_rgb(255, 175, 120)),
-            );
+            ui.colored_label(crate::studio_ui::ERROR, err);
+        } else if self.navmesh.is_none() {
+            ui.small("Build a mesh in Navigation to see paths and plan routes.");
+        }
+        if !self.show_navmesh || self.navmesh.is_none() {
+            return;
         }
 
         ui.horizontal(|ui| {
@@ -754,12 +731,12 @@ impl NavOverlayState {
         });
     }
 
-    /// Embedded Point-to-Point Route Planner section for the Studio Inspector Map & Nav tab.
+    /// Route planner in the Explore panel.
     pub fn draw_route_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong(
-                egui::RichText::new("Point-to-Point Route")
-                    .color(egui::Color32::from_rgb(255, 218, 125)),
+                egui::RichText::new("Route planner")
+                    .color(crate::studio_ui::ACCENT),
             );
             if self.pending_job_id.is_some() {
                 ui.label(
@@ -771,8 +748,8 @@ impl NavOverlayState {
         });
 
         ui.add_space(3.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Water:").small());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Water").small());
             for mode in [
                 WaterMode::AvoidWater,
                 WaterMode::Normal,
@@ -785,11 +762,11 @@ impl NavOverlayState {
                 };
                 let tip = match mode {
                     WaterMode::AvoidWater => {
-                        "Avoid water as much as physically possible; only enter water if unavoidable."
+                        "Enter water only when necessary."
                     }
                     WaterMode::Normal => "Balanced shortest route across land and water.",
                     WaterMode::FollowWater => {
-                        "Follow rivers, lakes, swamps, and coastlines; only go on land if unavoidable."
+                        "Stay near water where possible."
                     }
                 };
                 if ui
@@ -803,7 +780,7 @@ impl NavOverlayState {
         });
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let picking_a = self.pick_slot == Some(RoutePickSlot::Start);
             let picking_b = self.pick_slot == Some(RoutePickSlot::Goal);
             if ui
@@ -846,7 +823,7 @@ impl NavOverlayState {
             );
         } else if self.start_world.is_none() || self.goal_world.is_none() {
             ui.label(
-                egui::RichText::new("Tip: Shift+Click the map anytime to drop A and B.")
+                egui::RichText::new("Shift-click the map to set the start and end.")
                     .small()
                     .color(egui::Color32::from_rgb(160, 190, 215)),
             );
@@ -882,10 +859,9 @@ impl NavOverlayState {
 
             ui.label(
                 egui::RichText::new(format!(
-                    "Distance: {dist_str}  (+{:.0}m / -{:.0}m)  [{:.0} ms]",
+                    "{dist_str}  ·  +{:.0} m / -{:.0} m",
                     r.elevation_gain_cm * 0.01,
-                    r.elevation_loss_cm * 0.01,
-                    r.compute_ms
+                    r.elevation_loss_cm * 0.01
                 ))
                 .color(egui::Color32::from_rgb(245, 245, 250)),
             );

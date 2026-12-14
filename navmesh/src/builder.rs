@@ -1462,6 +1462,15 @@ fn emit_horizontal_portal_pair(
 }
 
 pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(NavMesh, NavMeshStats)> {
+    build_navmesh_with_progress(scene, cfg, |_, _, _, _| {})
+}
+
+pub fn build_navmesh_with_progress(
+    scene: &CollisionScene,
+    cfg: &NavMeshConfig,
+    report: impl Fn(u8, &'static str, usize, usize) + Sync,
+) -> Result<(NavMesh, NavMeshStats)> {
+    report(1, "Indexing collision geometry", 0, 0);
     let t_start = Instant::now();
     let ls = &scene.manifest.landscape;
 
@@ -1600,6 +1609,7 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
     // 3. Build all active tiles in parallel
     let done_counter = AtomicUsize::new(0);
     let total_active = active_coords.len();
+    report(2, "Building navigation tiles", 0, total_active);
     let built_tiles: Vec<BuiltTile> = active_coords
         .par_iter()
         .map(|&(tx, ty)| {
@@ -1756,6 +1766,9 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
             let built = build_tile_polygons(tx, ty, &mut chf, tile_bmin_x, tile_bmin_y, cs, ch, tile_cells, border);
 
             let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if done % (total_active / 200).max(1) == 0 || done == total_active {
+                report(2, "Building navigation tiles", done, total_active);
+            }
             if done % 2500 == 0 || done == total_active {
                 println!(
                     "  [NavMesh] Tiles built: {}/{} ({:.1}%) | {:.1}s",
@@ -1774,6 +1787,7 @@ pub fn build_navmesh(scene: &CollisionScene, cfg: &NavMeshConfig) -> Result<(Nav
         t_start.elapsed().as_secs_f64()
     );
 
+    report(2, "Connecting routes across tiles", 0, 0);
     // 4. Assemble global polygon array & map (tx, ty) -> BuiltTile index + global poly_start
     let mut tile_indices = vec![NavTileIndex { poly_start: 0, poly_count: 0 }; total_tiles];
     let mut tile_lookup: Vec<Option<usize>> = vec![None; total_tiles];

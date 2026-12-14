@@ -97,6 +97,8 @@ pub fn build_manifest(
     let cm_per_pixel = span_cm / total_width.max(1) as f32;
     let levels = build_levels_meta(grid, max_zoom, cm_per_pixel);
     PyramidManifest {
+        render_revision: 0,
+        tile_settings: None,
         map_path,
         grid,
         tile_size,

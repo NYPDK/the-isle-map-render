@@ -435,17 +435,23 @@ impl GrassField {
         } else {
             total_len
         });
-        for chunk in per_job {
-            if max_instances > 0 {
-                let rem = max_instances.saturating_sub(out.len());
-                if rem == 0 {
-                    break;
+        if max_instances > 0 && total_len > max_instances {
+            // A preview budget must reach every landscape component. Taking
+            // just the first records creates a hard line across large views.
+            let mut start = 0;
+            for chunk in per_job {
+                let end = start + chunk.len();
+                while out.len() < max_instances {
+                    let index = out.len() * total_len / max_instances;
+                    if index >= end {
+                        break;
+                    }
+                    out.push(chunk[index - start]);
                 }
-                let take = chunk.len().min(rem);
-                out.extend_from_slice(&chunk[..take]);
-            } else {
-                out.extend(chunk);
+                start = end;
             }
+        } else {
+            out.extend(per_job.into_iter().flatten());
         }
         out
     }

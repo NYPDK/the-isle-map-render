@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=The Isle Map Studio
+Comment=Explore maps and render island scenes
+Exec=isle-map-studio %f
+Icon=isle-map-studio
+Categories=Graphics;
+Terminal=false

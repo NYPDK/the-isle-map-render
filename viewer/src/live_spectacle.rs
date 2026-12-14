@@ -34,12 +34,6 @@ pub enum LiveSpectacleAction {
         tx: u32,
         ty: u32,
         path: PathBuf,
-        follow_tile: bool,
-    },
-    FlyToTile {
-        tx: u32,
-        ty: u32,
-        zoom: u32,
     },
     RenderFinished {
         completed: u32,
@@ -52,7 +46,6 @@ pub enum LiveSpectacleAction {
 pub struct TelemetryPillActions {
     pub stop_render: bool,
     pub dismiss_pill: bool,
-    pub fly_to_active: bool,
 }
 
 pub struct LiveSpectacleState {
@@ -73,14 +66,19 @@ pub struct LiveSpectacleState {
     pub skipped_count: u32,
     pub total_count: u32,
     pub tile_times_s: VecDeque<f32>,
+    tile_eta: Option<(Instant, f32)>,
 
     pub started_at: Option<Instant>,
     pub finished_at: Option<Instant>,
     pub active_gpu: String,
     pub phase: String,
+    step: u8,
+    pub(crate) stage_counts: Option<(u64, u64)>,
+    pub(crate) succeeded: bool,
     pub last_error: Option<String>,
 
     pub follow_active_tile: bool,
+    last_follow_target: Option<(f64, f64, f64)>,
     pub show_blueprint_grid: bool,
     pub show_log_drawer: bool,
     pub logs: VecDeque<String>,
@@ -120,12 +118,17 @@ impl LiveSpectacleState {
             skipped_count: 0,
             total_count: 0,
             tile_times_s: VecDeque::new(),
+            tile_eta: None,
             started_at: None,
             finished_at: None,
             active_gpu: "Auto Discrete GPU".to_string(),
             phase: "Idle".to_string(),
+            step: 1,
+            stage_counts: Some((0, 0)),
+            succeeded: false,
             last_error: None,
             follow_active_tile: false,
+            last_follow_target: None,
             show_blueprint_grid: true,
             show_log_drawer: false,
             logs: VecDeque::new(),
@@ -136,6 +139,25 @@ impl LiveSpectacleState {
             pyramid_progress: None,
             pyramid_busy: false,
         }
+    }
+
+    pub fn cancel_pick(&mut self) {
+        self.picking_subrange = false;
+        self.subrange_drag_a = None;
+        self.subrange_drag_b = None;
+    }
+
+    pub fn begin_image(&mut self, title: &str) {
+        *self = Self {
+            active: true,
+            visible_pill: true,
+            started_at: Some(Instant::now()),
+            phase: title.to_string(),
+            follow_active_tile: self.follow_active_tile,
+            logs: std::mem::take(&mut self.logs),
+            ..Self::new()
+        };
+        self.push_log(title.to_string());
     }
 
     pub fn begin_session(
@@ -154,6 +176,7 @@ impl LiveSpectacleState {
         self.tile_size = tile_size.max(64);
         self.max_zoom = max_zoom;
         self.active_tile = None;
+        self.last_follow_target = None;
         self.active_block = None;
         self.recent_arrivals.clear();
         self.completed_tiles.clear();
@@ -162,10 +185,14 @@ impl LiveSpectacleState {
         self.skipped_count = 0;
         self.total_count = total_tiles.max(1);
         self.tile_times_s.clear();
+        self.tile_eta = None;
         self.started_at = Some(Instant::now());
         self.finished_at = None;
         self.active_gpu = gpu_label;
-        self.phase = "Initializing Vulkan RT...".to_string();
+        self.phase = "Preparing map tiles".to_string();
+        self.step = 1;
+        self.stage_counts = Some((0, 0));
+        self.succeeded = false;
         self.last_error = None;
         self.show_blueprint_grid = true;
         self.push_log(format!(
@@ -181,8 +208,87 @@ impl LiveSpectacleState {
         self.logs.push_back(line);
     }
 
+    /// Follow the newest render start once per frame. Encoder workers finish
+    /// independently, so a tile arriving on disk never sets the camera target.
+    pub(crate) fn update_follow_camera(
+        &mut self,
+        cam: &mut Camera,
+        source: &MapSource,
+        [width, height]: [u32; 2],
+        [left, top]: [f64; 2],
+    ) {
+        if !self.follow_active_tile
+            || !self.active
+            || !source.is_live_blueprint
+            || source.root != self.out_dir
+        {
+            // Leave unrelated navigation (e.g. a landmark) alone.
+            if let Some(previous) = self.last_follow_target.take()
+                && cam.fly_target == Some(previous)
+            {
+                cam.fly_target = None;
+            }
+            return;
+        }
+        let Some(tile) = &self.active_tile else {
+            return;
+        };
+        if tile.zoom != self.max_zoom || tile.tx >= self.grid || tile.ty >= self.grid {
+            return;
+        }
+
+        // Both render paths visit the four children of a pyramid tile together.
+        // Hold their frame steady while the highlight advances through the group.
+        let bounds = (0, 0, self.grid - 1, self.grid - 1);
+        let (x0, y0, x1, y1) = self.selected_subrange.unwrap_or(bounds);
+        let center = |index: u32, lo: u32, hi: u32| {
+            let pair = (index / 2) * 2;
+            let first = pair.max(lo);
+            let last = (pair + 1).min(hi);
+            (first + last + 1) as f64 * 0.5 * source.tile_size as f64
+        };
+        // Keep the same scale at partial groups along map and selection edges.
+        let span = (width as f64 - left).min(height as f64 - top).max(1.0);
+        let mut view = cam.clone();
+        let min_zoom = cam.min_zoom(source.total_width, source.total_height, width, height);
+        view.zoom = (span / (3.0 * source.tile_size as f64)).clamp(min_zoom, 4.0);
+        view.cx = center(tile.tx, x0, x1) - left * 0.5 / view.zoom;
+        view.cy = center(tile.ty, y0, y1) - top * 0.5 / view.zoom;
+        view.clamp(source.total_width, source.total_height, width, height);
+        let target = (view.cx, view.cy, view.zoom);
+        if self.last_follow_target != Some(target) {
+            self.last_follow_target = Some(target);
+            cam.vel_x = 0.0;
+            cam.vel_y = 0.0;
+            cam.fly_target = Some(target);
+        }
+    }
+
     pub fn apply_event(&mut self, ev: &RenderEvent, now: Instant) -> LiveSpectacleAction {
         match ev {
+            RenderEvent::Stage { step, name, completed, total } => {
+                self.step = *step;
+                let n = if self.phase == *name {
+                    self.stage_counts.map(|p| p.0).unwrap_or(0).max(u64::from(*completed))
+                } else { u64::from(*completed) };
+                self.phase.clone_from(name);
+                self.stage_counts = Some((n, u64::from(*total)));
+                self.active_tile = None;
+                self.active_block = None;
+                LiveSpectacleAction::None
+            }
+            RenderEvent::DepthProgress { completed, total, saving } => {
+                self.step = if *saving || completed >= total { 3 } else { 2 };
+                self.stage_counts = Some((u64::from(*completed), u64::from(*total)));
+                self.phase = if *saving && completed >= total {
+                    "Finishing depth map".into()
+                } else if *saving || completed >= total {
+                    "Saving depth map".into()
+                } else {
+                    "Exporting depth map".into()
+                };
+                LiveSpectacleAction::None
+            }
             RenderEvent::Devices { devices } => {
                 if let Some(sel) = devices.iter().find(|d| d.recommended) {
                     self.active_gpu = format!("{} ({})", sel.name, sel.backend);
@@ -214,7 +320,9 @@ impl LiveSpectacleState {
                         self.active_gpu = dev.clone();
                     }
                 }
-                self.phase = "Vulkan RT Ready".to_string();
+                self.step = 2;
+                self.phase = "Preparing map tiles".into();
+                self.stage_counts = None;
                 self.push_log(format!(
                     "[RT] Init {}x{} (z{}, {}px) on {} | {} target tiles",
                     self.grid, self.grid, self.max_zoom, self.tile_size, self.active_gpu, self.total_count
@@ -238,7 +346,7 @@ impl LiveSpectacleState {
                     x1: *x1,
                     y1: *y1,
                 });
-                self.phase = format!("Loading Block [{x0},{y0}..{x1},{y1}]");
+                self.phase = "Loading next map section".into();
                 let msg = message
                     .clone()
                     .unwrap_or_else(|| format!("Building RT TLAS for block ({bx},{by}) [{x0},{y0}..{x1},{y1}]"));
@@ -257,16 +365,9 @@ impl LiveSpectacleState {
                     zoom: z,
                     started_at: now,
                 });
-                self.phase = format!("Tracing Tile ({tx}, {ty})");
-                if self.follow_active_tile {
-                    LiveSpectacleAction::FlyToTile {
-                        tx: *tx,
-                        ty: *ty,
-                        zoom: z,
-                    }
-                } else {
-                    LiveSpectacleAction::None
-                }
+                self.phase = format!("Rendering tile ({tx}, {ty})");
+                self.stage_counts = None;
+                LiveSpectacleAction::None
             }
             RenderEvent::TileDone {
                 tx,
@@ -274,6 +375,7 @@ impl LiveSpectacleState {
                 zoom,
                 path,
                 elapsed_s,
+                eta_s,
                 completed,
                 total,
                 skipped,
@@ -284,7 +386,7 @@ impl LiveSpectacleState {
                     *zoom
                 };
                 if let Some(cur) = &self.active_tile {
-                    if cur.tx == *tx && cur.ty == *ty {
+                    if cur.tx == *tx && cur.ty == *ty && cur.zoom == z {
                         self.active_tile = None;
                     }
                 }
@@ -293,6 +395,7 @@ impl LiveSpectacleState {
                     self.skipped_count = self.skipped_count.saturating_add(1);
                 } else {
                     self.completed_tiles.insert((*tx, *ty));
+                    self.tile_eta = eta_s.map(|eta| (now, eta));
                     if *elapsed_s > 0.001 {
                         if self.tile_times_s.len() >= 32 {
                             self.tile_times_s.pop_front();
@@ -301,7 +404,7 @@ impl LiveSpectacleState {
                     }
                 }
                 if *completed > 0 {
-                    self.completed_count = *completed;
+                    self.completed_count = self.completed_count.max(*completed);
                 } else {
                     self.completed_count =
                         (self.completed_tiles.len() + self.skipped_tiles.len()) as u32;
@@ -331,7 +434,6 @@ impl LiveSpectacleState {
                     tx: *tx,
                     ty: *ty,
                     path: full_path,
-                    follow_tile: self.follow_active_tile,
                 }
             }
             RenderEvent::TileSkipped {
@@ -350,7 +452,7 @@ impl LiveSpectacleState {
                 self.skipped_tiles.insert((*tx, *ty));
                 self.skipped_count = self.skipped_count.saturating_add(1);
                 if let Some(c) = completed {
-                    self.completed_count = *c;
+                    self.completed_count = self.completed_count.max(*c);
                 } else {
                     self.completed_count =
                         (self.completed_tiles.len() + self.skipped_tiles.len()) as u32;
@@ -374,7 +476,6 @@ impl LiveSpectacleState {
                     tx: *tx,
                     ty: *ty,
                     path: full_path,
-                    follow_tile: false,
                 }
             }
             RenderEvent::Error { message, fatal } => {
@@ -382,8 +483,10 @@ impl LiveSpectacleState {
                 self.push_log(format!("[ERROR] {message}"));
                 if *fatal {
                     self.active = false;
+                    self.finished_at = Some(now);
+                    self.succeeded = false;
                     self.active_tile = None;
-                    self.phase = "Render Failed".to_string();
+                    self.phase = "Render failed. Open the log for details.".into();
                 }
                 LiveSpectacleAction::None
             }
@@ -399,7 +502,7 @@ impl LiveSpectacleState {
                 self.active_block = None;
                 self.finished_at = Some(now);
                 if *completed > 0 {
-                    self.completed_count = *completed;
+                    self.completed_count = self.completed_count.max(*completed);
                 }
                 if *skipped > 0 {
                     self.skipped_count = *skipped;
@@ -407,7 +510,8 @@ impl LiveSpectacleState {
                 if *total > 0 {
                     self.total_count = *total;
                 }
-                self.phase = format!("Render Complete ({:.1}s)", elapsed_s);
+                self.phase = format!("Render complete ({:.1}s)", elapsed_s);
+                self.succeeded = true;
                 self.push_log(format!(
                     "[RT] Finished: {}/{} tiles ({} skipped) in {:.1}s",
                     self.completed_count, self.total_count, self.skipped_count, elapsed_s
@@ -422,19 +526,23 @@ impl LiveSpectacleState {
     }
 
     pub fn mark_exited(&mut self, success: bool, cancelled: bool, code: Option<i32>, now: Instant) {
-        if self.active {
+        if self.active || (self.succeeded && (!success || cancelled)) {
+            self.succeeded = success && !cancelled;
             self.active = false;
             self.active_tile = None;
             self.active_block = None;
             self.finished_at = Some(now);
             if cancelled {
-                self.phase = "Render Stopped".to_string();
-                self.push_log("[Studio] Vulkan RT render stopped by user.".to_string());
+                self.phase = "Render stopped".into();
+                self.push_log("[Studio] Render stopped.".to_string());
             } else if success {
-                self.phase = "Render Complete".to_string();
+                self.phase = "Render complete".into();
             } else {
-                let msg = format!("Renderer exited with code {:?}", code);
-                self.phase = msg.clone();
+                let msg = match code {
+                    Some(code) => format!("Renderer exited with code {code}"),
+                    None => "Renderer stopped unexpectedly".into(),
+                };
+                self.phase = "Render failed. Open the log for details.".into();
                 self.last_error = Some(msg.clone());
                 self.push_log(format!("[ERROR] {msg}"));
             }
@@ -470,10 +578,9 @@ impl LiveSpectacleState {
         Some(sum / self.tile_times_s.len() as f32)
     }
 
-    pub fn eta_seconds(&self) -> Option<f32> {
-        let spt = self.avg_sec_per_tile()?;
-        let remaining = self.total_count.saturating_sub(self.completed_count);
-        Some(remaining as f32 * spt)
+    pub fn eta_seconds(&self, now: Instant) -> Option<f32> {
+        let (reported, eta) = self.tile_eta?;
+        Some((eta - now.saturating_duration_since(reported).as_secs_f32()).max(0.))
     }
 
     pub fn elapsed_seconds(&self, now: Instant) -> f32 {
@@ -505,7 +612,8 @@ impl LiveSpectacleState {
         self.started_at = Some(now - Duration::from_secs(34));
         self.finished_at = None;
         self.active_gpu = "AMD Radeon RX 9070 XT (Vulkan RT)".to_string();
-        self.phase = "Tracing Tile (36, 44)".to_string();
+        self.phase = "Rendering tile (36, 44)".to_string();
+        self.stage_counts = None;
         self.follow_active_tile = false;
         self.show_blueprint_grid = true;
 
@@ -545,7 +653,7 @@ impl LiveSpectacleState {
             zoom: max_zoom,
             started_at: now - Duration::from_millis(1650),
         });
-        self.phase = format!("Tracing Tile ({}, {})", bx0 + 2, by0 + 2);
+        self.phase = format!("Rendering tile ({}, {})", bx0 + 2, by0 + 2);
         self.tile_times_s = VecDeque::from([0.44, 0.41, 0.46, 0.39, 0.43]);
         self.logs = VecDeque::from([
             "[RT] Discrete GPU: AMD Radeon RX 9070 XT (Vulkan RT) | 8 sun / 16 GI samples".into(),
@@ -606,7 +714,7 @@ impl LiveSpectacleState {
 
         // 1. Sleek Blueprint Island Bounds & Tile Grid during live render or empty blueprint mode
         // (Backdrop itself is drawn in the wgpu pass UNDER tiles so freshly landed tiles are never tinted!)
-        if self.active || source.is_live_blueprint {
+        if (self.active && self.total_count > 0) || source.is_live_blueprint {
             let full_rect = tile_rect_screen(0, 0, self.grid.saturating_sub(1), self.grid.saturating_sub(1), self.grid);
             if self.show_blueprint_grid {
                 let g = self.grid.max(1);
@@ -665,11 +773,7 @@ impl LiveSpectacleState {
                     egui::StrokeKind::Middle,
                 );
                 let count = (x1 - x0 + 1) * (y1 - y0 + 1);
-                let badge = format!(
-                    "REGION {x0},{y0}..{x1},{y1}  ({}x{} = {count} tiles)",
-                    x1 - x0 + 1,
-                    y1 - y0 + 1
-                );
+                let badge = format!("{count} tiles selected");
                 draw_floating_tag(
                     painter,
                     egui::pos2(r.center().x, r.top() - 14.0),
@@ -700,15 +804,6 @@ impl LiveSpectacleState {
                 egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(94, 234, 212, 185)),
                 egui::StrokeKind::Middle,
             );
-            if r.width() > 48.0 {
-                let tag = format!("MACRO-BLOCK [{},{}..{},{}]", blk.x0, blk.y0, blk.x1, blk.y1);
-                draw_floating_tag(
-                    painter,
-                    egui::pos2(r.left() + 82.0, r.top() - 13.0),
-                    &tag,
-                    egui::Color32::from_rgb(94, 234, 212),
-                );
-            }
         }
 
         // 4. Tile Arrival Glow & Fade-In Flash (~0.85s) on freshly completed tiles!
@@ -820,7 +915,7 @@ impl LiveSpectacleState {
             }
 
             // Crisp floating label above active tile
-            let tag = format!("TRACING ({}, {})  |  {:.1}s", cur.tx, cur.ty, elapsed);
+            let tag = format!("Tile {}, {}   ·   {:.1}s", cur.tx, cur.ty, elapsed);
             draw_floating_tag(
                 painter,
                 egui::pos2(r.center().x, r.top() - 14.0),
@@ -898,152 +993,60 @@ impl LiveSpectacleState {
             return actions;
         }
 
-        let pill_frame = egui::Frame::window(&ctx.style())
-            .fill(egui::Color32::from_rgba_unmultiplied(10, 16, 26, 244))
-            .stroke(egui::Stroke::new(
-                1.2,
-                if self.active {
-                    egui::Color32::from_rgba_unmultiplied(56, 189, 248, 175)
-                } else if self.last_error.is_some() {
-                    egui::Color32::from_rgba_unmultiplied(248, 113, 113, 175)
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(52, 211, 153, 165)
-                },
-            ))
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(14, 8));
-
-        egui::Area::new(egui::Id::new("live_telemetry_pill"))
+        let width = (ctx.screen_rect().width() - sidebar_offset_x - 56.).clamp(220., 430.);
+        let tiles = self.total_count > 0 && !self.pyramid_busy;
+        egui::Area::new(egui::Id::new("render_progress"))
             .order(egui::Order::Foreground)
             .fade_in(false)
-            .anchor(
-                egui::Align2::CENTER_TOP,
-                egui::vec2(sidebar_offset_x * 0.5, 48.0),
-            )
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(sidebar_offset_x * 0.5, crate::studio_ui::TOP_BAR_HEIGHT + 12.))
             .show(ctx, |ui| {
-                pill_frame.show(ui, |ui| {
-                    ui.set_min_width(470.0);
+                crate::studio_ui::glass_panel_frame(ctx).show(ui, |ui| {
+                    ui.set_width(width);
+                    if self.active {
+                        crate::progress::steps(ui, if tiles { "Tiles" } else { "Render" }, self.step);
+                    }
                     ui.horizontal(|ui| {
-                        // Pulsing status LED
-                        let led_col = if self.active {
-                            let p = 0.55 + 0.45 * (self.elapsed_seconds(now) * 4.5).sin();
-                            egui::Color32::from_rgba_unmultiplied(56, 224, 255, (p * 255.0) as u8)
-                        } else if self.pyramid_busy {
-                            egui::Color32::from_rgb(250, 204, 21)
-                        } else if self.last_error.is_some() {
-                            egui::Color32::from_rgb(248, 113, 113)
-                        } else {
-                            egui::Color32::from_rgb(52, 211, 153)
-                        };
-                        let (dot_r, _) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 4.5, led_col);
-
+                        if self.active || self.pyramid_busy { ui.spinner(); }
                         let title = if self.pyramid_busy {
-                            self.pyramid_progress
-                                .as_ref()
-                                .map(|p| p.stage.as_str())
-                                .unwrap_or("Building Pyramid...")
-                        } else {
-                            self.phase.as_str()
-                        };
-                        ui.strong(
-                            egui::RichText::new(title)
-                                .color(egui::Color32::from_rgb(235, 245, 255)),
-                        );
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.active {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Stop")
-                                                .small()
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .fill(egui::Color32::from_rgb(185, 45, 55)),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.stop_render = true;
-                                }
-                            } else if !self.pyramid_busy && ui.small_button("X").clicked() {
-                                actions.dismiss_pill = true;
-                            }
-                            if ui
-                                .selectable_label(self.show_log_drawer, "Logs")
-                                .on_hover_text("Toggle live RT renderer console log drawer")
-                                .clicked()
-                            {
-                                self.show_log_drawer = !self.show_log_drawer;
-                            }
-                            if ui
-                                .selectable_label(self.follow_active_tile, "Follow")
-                                .on_hover_text("Smoothly track the tile currently being traced")
-                                .clicked()
-                            {
-                                self.follow_active_tile = !self.follow_active_tile;
-                                if self.follow_active_tile {
-                                    actions.fly_to_active = true;
-                                }
-                            }
-                        });
+                            self.pyramid_progress.as_ref().map(|p| p.stage.as_str()).unwrap_or("Building zoom levels")
+                        } else { &self.phase };
+                        let color = if self.last_error.is_some() { crate::studio_ui::ERROR } else { crate::studio_ui::ACCENT };
+                        ui.add(egui::Label::new(egui::RichText::new(title).strong().color(color)).wrap());
                     });
-
-                    ui.add_space(4.0);
-                    let frac = if self.pyramid_busy {
-                        self.pyramid_progress
-                            .as_ref()
-                            .map(|p| p.completed as f32 / p.total.max(1) as f32)
-                            .unwrap_or(0.0)
+                    let counts = if self.pyramid_busy {
+                        self.pyramid_progress.as_ref().map(|p| (p.completed, p.total)).unwrap_or((0, 0))
                     } else {
-                        self.progress_fraction()
+                        self.stage_counts.unwrap_or((self.completed_count.into(), self.total_count.into()))
                     };
-                    let bar = egui::ProgressBar::new(frac)
-                        .desired_height(6.0)
-                        .fill(if self.pyramid_busy {
-                            egui::Color32::from_rgb(250, 204, 21)
-                        } else if self.active {
-                            egui::Color32::from_rgb(56, 189, 248)
-                        } else {
-                            egui::Color32::from_rgb(52, 211, 153)
-                        });
-                    ui.add(bar);
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let pct = frac * 100.0;
-                        let elapsed = format_duration_mmss(self.elapsed_seconds(now));
-                        let spt_txt = self
-                            .avg_sec_per_tile()
-                            .map(|v| format!("{v:.2} s/tile"))
-                            .unwrap_or_else(|| "-- s/tile".to_string());
-                        let eta_txt = if self.active {
-                            self.eta_seconds()
-                                .map(|e| format!("ETA {}", format_duration_mmss(e)))
-                                .unwrap_or_else(|| "ETA --:--".to_string())
-                        } else {
-                            "Done".to_string()
-                        };
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}/{} tiles ({pct:.1}%)  |  {elapsed}  |  {spt_txt}  |  {eta_txt}",
-                                self.completed_count, self.total_count
-                            ))
-                            .small()
-                            .color(egui::Color32::from_rgb(180, 214, 240)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(&self.active_gpu)
-                                    .small()
-                                    .color(egui::Color32::from_rgb(125, 224, 180)),
-                            );
-                        });
+                    let detail = if tiles && self.stage_counts.is_none() && self.active {
+                        match self.eta_seconds(now) {
+                            Some(eta) if eta > 0. => Some(format!("About {} left for tiles", format_duration_mmss(eta.ceil()))),
+                            _ if self.total_count.saturating_sub(self.completed_count) > 5 => Some("Estimating tile time…".into()),
+                            _ => None,
+                        }
+                    } else if tiles && self.succeeded {
+                        Some(format!("{} tiles · {} reused", self.total_count, self.skipped_count))
+                    } else { None };
+                    crate::progress::meter(ui, counts, self.active || self.pyramid_busy,
+                        self.succeeded, self.elapsed_seconds(now), detail);
+                    ui.horizontal_wrapped(|ui| {
+                        if self.active {
+                            if ui.button("Stop").clicked() { actions.stop_render = true; }
+                        } else if !self.pyramid_busy && ui.button("Dismiss").clicked() {
+                            actions.dismiss_pill = true;
+                        }
+                        if ui.selectable_label(self.show_log_drawer, "Log").clicked() {
+                            self.show_log_drawer = !self.show_log_drawer;
+                        }
+                        if tiles && self.active && self.step < 3 && ui.selectable_label(self.follow_active_tile, "Follow tile")
+                            .on_hover_text("Keep the active tile and its neighbors in view as the render advances.")
+                            .clicked()
+                        {
+                            self.follow_active_tile = !self.follow_active_tile;
+                        }
                     });
                 });
             });
-
         actions
     }
 
@@ -1052,15 +1055,7 @@ impl LiveSpectacleState {
         if !self.show_log_drawer {
             return;
         }
-        let drawer_frame = egui::Frame::window(&ctx.style())
-            .fill(egui::Color32::from_rgba_unmultiplied(8, 12, 20, 246))
-            .stroke(egui::Stroke::new(
-                1.1,
-                egui::Color32::from_rgba_unmultiplied(72, 138, 198, 145),
-            ))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(10, 8));
-
+        let drawer_frame = crate::studio_ui::glass_panel_frame(ctx);
         egui::Area::new(egui::Id::new("live_log_drawer"))
             .order(egui::Order::Foreground)
             .fade_in(false)
@@ -1070,10 +1065,10 @@ impl LiveSpectacleState {
             )
             .show(ctx, |ui| {
                 drawer_frame.show(ui, |ui| {
-                    ui.set_width(640.0);
+                    ui.set_width((ctx.screen_rect().width() - sidebar_offset_x - 56.).clamp(220., 640.));
                     ui.horizontal(|ui| {
                         ui.strong(
-                            egui::RichText::new("Live Vulkan RT Console")
+                            egui::RichText::new("Render log")
                                 .small()
                                 .color(egui::Color32::from_rgb(140, 210, 250)),
                         );
@@ -1138,5 +1133,146 @@ pub fn format_duration_mmss(secs: f32) -> String {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
         format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: [u32; 2] = [1536, 976];
+    const INSETS: [f64; 2] = [336., 76.];
+
+    fn session() -> (LiveSpectacleState, MapSource, Camera) {
+        let source = MapSource::blueprint_live(
+            "live".into(),
+            "Test",
+            7,
+            1024,
+            "png",
+            [0., 0.],
+            [700., 700.],
+        );
+        let mut live = LiveSpectacleState::new();
+        live.begin_session(source.root.clone(), 7, 1024, 3, 49, "Test".into());
+        live.follow_active_tile = true;
+        let cam = Camera::fit_full(
+            source.total_width,
+            source.total_height,
+            WINDOW[0],
+            WINDOW[1],
+        );
+        (live, source, cam)
+    }
+
+    fn start(live: &mut LiveSpectacleState, tx: u32, ty: u32) {
+        live.apply_event(&RenderEvent::TileStart { tx, ty, zoom: 3 }, Instant::now());
+    }
+
+    #[test]
+    fn late_writes_and_skips_never_reverse_a_pan() {
+        let (mut live, source, mut cam) = session();
+        let now = Instant::now();
+        start(&mut live, 0, 0);
+        start(&mut live, 2, 0);
+        start(&mut live, 4, 0);
+        live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+        let target = cam.fly_target.unwrap();
+        assert!(target.0 > cam.cx);
+        let done = |tx| RenderEvent::TileDone {
+            tx,
+            ty: 0,
+            zoom: 3,
+            path: String::new(),
+            elapsed_s: 0.2,
+            eta_s: None,
+            completed: 0,
+            total: 49,
+            skipped: false,
+        };
+        let skip = RenderEvent::TileSkipped {
+            tx: 6,
+            ty: 0,
+            zoom: 3,
+            path: None,
+            completed: None,
+            total: None,
+        };
+        for event in [done(2), skip, done(4), done(0)] {
+            let previous_x = cam.cx;
+            assert!(matches!(
+                live.apply_event(&event, now),
+                LiveSpectacleAction::ReloadTile { .. }
+            ));
+            live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+            assert_eq!(cam.fly_target, Some(target));
+            cam.update(
+                1. / 60.,
+                source.total_width,
+                source.total_height,
+                WINDOW[0],
+                WINDOW[1],
+            );
+            assert!(cam.cx > previous_x && cam.cx < target.0);
+        }
+        assert_eq!(live.completed_tiles.len(), 3);
+        assert!(live.skipped_tiles.contains(&(6, 0)));
+        assert!(live.active_tile.is_none());
+    }
+
+    #[test]
+    fn one_steady_view_per_group_with_constant_zoom_at_the_edges() {
+        let (mut live, source, mut cam) = session();
+        start(&mut live, 2, 2);
+        live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+        for _ in 0..90 {
+            cam.update(
+                1. / 60.,
+                source.total_width,
+                source.total_height,
+                WINDOW[0],
+                WINDOW[1],
+            );
+        }
+        assert!(cam.fly_target.is_none());
+        let (x, y) = cam.map_to_screen(3. * 1024., 3. * 1024., WINDOW[0].into(), WINDOW[1].into());
+        assert!((x - 936.).abs() < 0.01 && (y - 526.).abs() < 0.01);
+        for (tx, ty) in [(3, 2), (2, 3), (3, 3)] {
+            start(&mut live, tx, ty);
+            live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+            assert!(cam.fly_target.is_none());
+            assert_eq!(
+                live.active_tile.as_ref().map(|t| (t.tx, t.ty)),
+                Some((tx, ty))
+            );
+        }
+        live.selected_subrange = Some((2, 2, 6, 4));
+        start(&mut live, 6, 4);
+        live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+        let (cx, cy, zoom) = cam.fly_target.unwrap();
+        assert_eq!(zoom, cam.zoom);
+        assert!((cx + INSETS[0] * 0.5 / zoom - 6.5 * 1024.).abs() < 0.01);
+        assert!((cy + INSETS[1] * 0.5 / zoom - 4.5 * 1024.).abs() < 0.01);
+    }
+
+    #[test]
+    fn toggling_follow_only_controls_the_live_map() {
+        let (mut live, mut source, mut cam) = session();
+        start(&mut live, 2, 3);
+        for enabled in [false, true, false, true] {
+            live.follow_active_tile = enabled;
+            live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+            assert_eq!(cam.fly_target.is_some(), enabled);
+        }
+        source.root = "another-map".into();
+        live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+        assert!(cam.fly_target.is_none());
+        source.root = live.out_dir.clone();
+        live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+        let landmark = Some((1024., 1024., 1.0));
+        cam.fly_target = landmark;
+        live.mark_exited(false, true, None, Instant::now());
+        live.update_follow_camera(&mut cam, &source, WINDOW, INSETS);
+        assert_eq!(cam.fly_target, landmark);
     }
 }

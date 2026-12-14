@@ -11,7 +11,7 @@ pub const RT_MAX_TLAS_INSTANCES: u32 = 262_144;
 pub const RT_LANDSCAPE_CUSTOM_DATA: u32 = 0x00FF_FFFF;
 
 // Unified GPU geometry attribute pool capacities (70.9 MB total VRAM, zero reallocation!)
-// Static meshes occupy [0..SPLINE_*_BASE) permanently; active 4x4 block spline meshes occupy [SPLINE_*_BASE..MAX_*)
+// Static meshes occupy [0..SPLINE_*_BASE) permanently; active block spline meshes occupy [SPLINE_*_BASE..MAX_*)
 const STATIC_UV_CAP: u32 = 3_600_000;
 const SPLINE_UV_CAP: u32 = 1_200_000;
 const TOTAL_UV_CAP: u32 = STATIC_UV_CAP + SPLINE_UV_CAP;
@@ -67,6 +67,25 @@ pub struct BlockKey {
     pub bx: i32,
     pub by: i32,
     pub span_cm: i32,
+    anchor: [u32; 2],
+    sun: [u32; 3],
+}
+
+// Allow low-angle shadows from roughly 100 m structures up to the ray limit.
+// The all-sided margin also covers soft rays and indirect illumination.
+pub fn shadow_bounds(
+    x0: f32, y0: f32, x1: f32, y1: f32, sun: [f32; 3], wide: bool,
+) -> [f32; 4] {
+    if wide {
+        return [x0 - 45_000., y0 - 45_000., x1 + 45_000., y1 + 45_000.];
+    }
+    let reach = (10_000. / sun[2].max(0.01)).clamp(26_000., 65_000.);
+    [
+        x0 - 12_000. + sun[0].min(0.) * reach,
+        y0 - 12_000. + sun[1].min(0.) * reach,
+        x1 + 12_000. + sun[0].max(0.) * reach,
+        y1 + 12_000. + sun[1].max(0.) * reach,
+    ]
 }
 
 struct CachedBlock {
@@ -75,13 +94,14 @@ struct CachedBlock {
     _ls_blas: Option<wgpu::Blas>,
     // Keep active block's spline BLASes alive while referenced by TLAS
     _spline_blases: HashMap<u32, Option<MeshBlasEntry>>,
-    // Counts of already-populated static TLAS slots & metadata entries (written ONCE per 16-tile block!)
+    // Counts of already-populated static TLAS slots & metadata entries (written once per block.)
     static_tlas_count: usize,
     static_meta_count: usize,
 }
 
 /// Manages hardware Vulkan Ray Tracing acceleration structures & global RT material/UV/texture tables.
 pub struct RtScene {
+    tile_dim: u32,
     pub rt_bgl: wgpu::BindGroupLayout,
     pub rt_bg: wgpu::BindGroup,
 
@@ -109,7 +129,7 @@ pub struct RtScene {
     static_idx_cursor: u32,
     static_sec_cursor: u32,
 
-    // Per-4x4-block transient spline geometry & landscape BLAS cache
+    // Per-block transient spline geometry & landscape BLAS cache
     spline_uv_cursor: u32,
     spline_idx_cursor: u32,
     spline_sec_cursor: u32,
@@ -122,6 +142,7 @@ pub struct RtScene {
 
 impl RtScene {
     pub fn new(
+        tile_dim: u32,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
@@ -317,8 +338,8 @@ impl RtScene {
         let global_ls_albedo_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rt_global_ls_albedo"),
             size: wgpu::Extent3d {
-                width: 4096,
-                height: 4096,
+                width: tile_dim * 2,
+                height: tile_dim * 2,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -663,6 +684,7 @@ impl RtScene {
         );
 
         Ok(Self {
+            tile_dim,
             rt_bgl,
             rt_bg,
             tlas,
@@ -691,6 +713,37 @@ impl RtScene {
         })
     }
 
+    // Keep blocks near 1 km across. Four medium tiles span 3 km, enough to
+    // exhaust the TLAS in dense forest and cut off shadows at block edges.
+    fn block_span(tile_span: f32) -> f32 {
+        if tile_span <= 25_000.0 {
+            tile_span * 4.0
+        } else if tile_span <= 50_000.0 {
+            tile_span * 2.0
+        } else {
+            tile_span
+        }
+    }
+
+    // A preview can pan anywhere within a block or change its sun direction.
+    // Neither the old bounds nor the old up-light margin are then sufficient.
+    fn block_key(
+        &self, scene: &Scene, x: f32, y: f32, span: f32, sun: [f32; 3],
+    ) -> (BlockKey, f32, f32, f32) {
+        let size = if self.tile_dim == crate::lighting_preview::SIDE { span } else { Self::block_span(span) };
+        let [ox, oy, _] = scene.manifest.world_min;
+        let bx = ((x + 0.5 * span - ox) / size).floor() as i32;
+        let by = ((y + 0.5 * span - oy) / size).floor() as i32;
+        let ax = if size == span { x } else { ox + bx as f32 * size };
+        let ay = if size == span { y } else { oy + by as f32 * size };
+        let key = BlockKey {
+            bx, by, span_cm: size.round() as i32,
+            anchor: [ax.to_bits(), ay.to_bits()],
+            sun: sun.map(f32::to_bits),
+        };
+        (key, ax, ay, size)
+    }
+
     pub fn will_rebuild_block(
         &self,
         scene: &Scene,
@@ -698,30 +751,17 @@ impl RtScene {
         tile_min_y: f32,
         tile_max_x: f32,
         tile_max_y: f32,
+        sun: [f32; 3],
     ) -> bool {
-        let tile_span = (tile_max_x - tile_min_x).max(tile_max_y - tile_min_y);
-        let is_wide_preview = tile_span > 100_000.0;
-        let block_span = if is_wide_preview {
-            tile_span
-        } else {
-            tile_span * 4.0
-        };
-        let cx = 0.5 * (tile_min_x + tile_max_x);
-        let cy = 0.5 * (tile_min_y + tile_max_y);
-        let bx = ((cx - scene.manifest.world_min[0]) / block_span).floor() as i32;
-        let by = ((cy - scene.manifest.world_min[1]) / block_span).floor() as i32;
-        let key = BlockKey {
-            bx,
-            by,
-            span_cm: block_span.round() as i32,
-        };
+        let span = (tile_max_x - tile_min_x).max(tile_max_y - tile_min_y);
+        let (key, ..) = self.block_key(scene, tile_min_x, tile_min_y, span, sun);
         self.active_block
             .as_ref()
             .map(|b| b.key != key)
             .unwrap_or(true)
     }
 
-    /// Ensures the 4x4 block's static world BLASes + Landscape Patch BLAS are cached & populated in TLAS[0..static],
+    /// Ensures the block's static world BLASes + Landscape Patch BLAS are cached & populated in TLAS[0..static],
     /// then incrementally patches ONLY the trailing local UE5 grass slice [static..total].
     /// Caller records `encoder.build_acceleration_structures(empty, [&rt_scene.tlas])` inside the tile's main encoder!
     pub fn prepare_tile_tlas(
@@ -739,24 +779,9 @@ impl RtScene {
         let tile_span = (tile_max_x - tile_min_x).max(tile_max_y - tile_min_y);
         let is_wide_preview = tile_span > 100_000.0; // > 1 km = overview/preview mode
 
-        // Compute 4x4 Morton block key aligned to scene.manifest.world_min so every 4x4 Morton quad
-        // in run_pyramid_render hits the EXACT same block (1 TLAS/Landscape-BLAS build per 16 tiles)!
-        let block_span = if is_wide_preview {
-            tile_span
-        } else {
-            tile_span * 4.0
-        };
-        let cx = 0.5 * (tile_min_x + tile_max_x);
-        let cy = 0.5 * (tile_min_y + tile_max_y);
-        let origin_x = scene.manifest.world_min[0];
-        let origin_y = scene.manifest.world_min[1];
-        let bx = ((cx - origin_x) / block_span).floor() as i32;
-        let by = ((cy - origin_y) / block_span).floor() as i32;
-        let key = BlockKey {
-            bx,
-            by,
-            span_cm: block_span.round() as i32,
-        };
+        let (key, b_min_x, b_min_y, block_span) =
+            self.block_key(scene, tile_min_x, tile_min_y, tile_span, sun_dir);
+        let (bx, by) = (key.bx, key.by);
 
         let need_rebuild_block = self
             .active_block
@@ -781,50 +806,30 @@ impl RtScene {
             self.spline_idx_cursor = STATIC_IDX_CAP;
             self.spline_sec_cursor = STATIC_SEC_CAP;
 
-            let b_min_x = if is_wide_preview {
-                tile_min_x
-            } else {
-                origin_x + bx as f32 * block_span
-            };
-            let b_min_y = if is_wide_preview {
-                tile_min_y
-            } else {
-                origin_y + by as f32 * block_span
-            };
             let b_max_x = b_min_x + block_span;
             let b_max_y = b_min_y + block_span;
 
-            // Asymmetric padding: +260m up-sun for tall trees/Dome/cliffs, +120m in other directions for bounce GI!
-            let (pad_neg_x, pad_pos_x, pad_neg_y, pad_pos_y) = if is_wide_preview {
-                (45_000.0f32, 45_000.0f32, 45_000.0f32, 45_000.0f32)
-            } else {
-                let sun_reach = 26_000.0f32; // 260 m toward sun
-                let gi_reach = 12_000.0f32; // 120 m around for bounce GI & sky occlusion
-                (
-                    gi_reach + (-sun_dir[0]).max(0.0) * sun_reach,
-                    gi_reach + (sun_dir[0]).max(0.0) * sun_reach,
-                    gi_reach + (-sun_dir[1]).max(0.0) * sun_reach,
-                    gi_reach + (sun_dir[1]).max(0.0) * sun_reach,
-                )
-            };
-
-            let q_min_x = b_min_x - pad_neg_x;
-            let q_min_y = b_min_y - pad_neg_y;
-            let q_max_x = b_max_x + pad_pos_x;
-            let q_max_y = b_max_y + pad_pos_y;
+            let [q_min_x, q_min_y, q_max_x, q_max_y] = shadow_bounds(
+                b_min_x, b_min_y, b_max_x, b_max_y, sun_dir, is_wide_preview,
+            );
 
             let mut inst_ids = scene.query_instances(q_min_x, q_min_y, q_max_x, q_max_y, false);
 
-            // For whole-island 4K previews (>1 km), keep largest 220k trees/rocks/buildings by world radius!
-            if is_wide_preview && inst_ids.len() > 210_000 {
-                let insts_all = scene.instances();
+            // Filter before budgeting. If a region still overflows, retain
+            // prominent casters across the entire block, independent of file order.
+            let insts_all = scene.instances();
+            inst_ids.retain(|&idx| {
+                let rec = &insts_all[idx as usize];
+                (!is_wide_preview || rec.flags & FLAG_IS_GRASS == 0)
+                    && scene.instance_casts_rt_shadow(rec)
+            });
+            let budget = if is_wide_preview { 220_000 } else { max_cap - 2 };
+            if inst_ids.len() > budget {
+                println!("[RT] Shadow detail for region ({bx},{by}): using the largest {budget} of {} casters.", inst_ids.len());
                 let mut scored: Vec<(u32, f32)> = inst_ids
                     .iter()
                     .filter_map(|&idx| {
                         let rec = &insts_all[idx as usize];
-                        if (rec.flags & FLAG_IS_GRASS) != 0 {
-                            return None;
-                        }
                         let hdr = scene.mesh_header(rec.mesh_id)?;
                         let ex = (hdr.bounds_max[0] - hdr.bounds_min[0]) * 0.5;
                         let ey = (hdr.bounds_max[1] - hdr.bounds_min[1]) * 0.5;
@@ -841,13 +846,18 @@ impl RtScene {
                         Some((idx, rad))
                     })
                     .collect();
-                scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-                scored.truncate(220_000);
+                if scored.len() > budget {
+                    scored.select_nth_unstable_by(budget, |a, b| {
+                        b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+                    });
+                    scored.truncate(budget);
+                }
                 inst_ids = scored.into_iter().map(|(idx, _)| idx).collect();
             }
 
-            // Build Landscape Patch BLAS at EXACT same resolution as G-buffer (step=1 for tiles, step=4 for 4K preview)
-            let ls_step = if is_wide_preview { 4 } else { 1 };
+            let ls_step = crate::renderer::landscape_step(
+                (tile_max_x - tile_min_x) / self.tile_dim as f32,
+            );
             let ls_blas = if let Some((ls_pos, ls_idx)) =
                 scene.build_landscape_rt_geometry(q_min_x, q_min_y, q_max_x, q_max_y, ls_step)
             {
@@ -857,14 +867,10 @@ impl RtScene {
             };
 
             // Collect unique static & spline meshes needed by this block (respecting UE5 CastShadow & skipping flat road/paint decals!)
-            let insts_all = scene.instances();
             let mut needed_static: Vec<u32> = Vec::new();
             let mut needed_spline: Vec<u32> = Vec::new();
             for &idx in &inst_ids {
                 let rec = &insts_all[idx as usize];
-                if !scene.instance_casts_rt_shadow(rec) {
-                    continue;
-                }
                 let mid = rec.mesh_id;
                 if (mid & SPLINE_MESH_BIT) != 0 {
                     needed_spline.push(mid);
@@ -890,7 +896,7 @@ impl RtScene {
                 &mut spline_blases,
             )?;
 
-            // Populate self.tlas[0..static_tlas_count] & upload static_inst_meta ONCE per 16-tile block!
+            // Populate self.tlas[0..static_tlas_count] & upload static_inst_meta once per block.
             let mut static_inst_meta = Vec::with_capacity(inst_ids.len());
             let mut static_tlas_count = 0usize;
             {
@@ -912,13 +918,7 @@ impl RtScene {
                 }
 
                 for &idx in &inst_ids {
-                    if static_tlas_count >= max_cap {
-                        break;
-                    }
                     let rec = &insts_all[idx as usize];
-                    if !scene.instance_casts_rt_shadow(rec) {
-                        continue;
-                    }
                     let entry_opt = if (rec.mesh_id & SPLINE_MESH_BIT) != 0 {
                         spline_blases.get(&rec.mesh_id).and_then(|o| o.as_ref())
                     } else {
@@ -926,9 +926,6 @@ impl RtScene {
                     };
                     let Some(entry) = entry_opt else { continue };
                     let custom_id = static_inst_meta.len() as u32;
-                    if custom_id >= RT_MAX_TLAS_INSTANCES - 2 {
-                        break;
-                    }
                     static_inst_meta.push(RtInstanceMetaGpu {
                         section_base: entry.section_base,
                         override_offset: rec.override_offset,
@@ -1010,10 +1007,10 @@ impl RtScene {
                 .context("TLAS grass slice out of bounds")?;
 
             if !is_wide_preview {
-                for g in local_grass {
-                    if total_tlas >= max_cap {
-                        break;
-                    }
+                // Spread a limited grass budget over the whole tile.
+                let count = local_grass.len().min(max_cap - static_tlas_count);
+                for i in 0..count {
+                    let g = &local_grass[i * local_grass.len() / count];
                     let Some(Some(entry)) = self.static_blases.get(&g.mesh_id) else {
                         continue;
                     };
@@ -1567,4 +1564,24 @@ pub fn pack_uv_f16x2(u: f32, v: f32) -> u32 {
     let hu = f32_to_f16(u.clamp(-65000.0, 65000.0)) as u32;
     let hv = f32_to_f16(v.clamp(-65000.0, 65000.0)) as u32;
     hu | (hv << 16)
+}
+
+#[cfg(test)]
+mod block_tests {
+    #[test]
+    fn low_light_reaches_offscreen_casters_in_the_correct_direction() {
+        let low = super::shadow_bounds(0., 0., 45_000., 45_000., [-0.98, 0., 0.19], false);
+        let high = super::shadow_bounds(0., 0., 45_000., 45_000., [-0.6, 0., 0.8], false);
+        assert!(low[0] < -60_000. && low[0] < high[0]);
+        assert_eq!(low[2], high[2]);
+        assert_eq!(low[3], high[3]);
+    }
+
+    #[test]
+    fn shadow_blocks_stay_local_at_all_map_sizes() {
+        for (grid, tiles) in [(75, 4), (38, 2), (16, 1), (4, 1)] {
+            let span = 1_219_200.0 / grid as f32;
+            assert_eq!(super::RtScene::block_span(span), span * tiles as f32);
+        }
+    }
 }

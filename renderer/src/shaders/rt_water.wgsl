@@ -3,11 +3,11 @@ enable wgpu_ray_query_vertex_return;
 
 // Hardware Ray-Traced Photorealistic Water, Rivers, Lakes, Swamps, Waterfalls, Beach Foam & Dome Glass.
 // Features:
-// - 6-band Nyquist-filtered directional trochoidal waves, cross-chop, wind wavelets & capillary micro-ripples
+// - Shoreward ocean swell, sheltered coves and separate wind ripples on inland water
 // - True optical Snell's law refraction (IOR 1.333) with dry-shore guard & subtle prismatic RGB dispersion
 // - Real hardware ray_query reflections of overhanging trees, cliffs, boulders, Dome & physical sky dome
 // - Dual-scale Voronoi F2-F1 sunlit underwater caustics occluded by 8-ray hardware RT area-sun shadows
-// - Exposure-gated lacy Voronoi shoreline swash foam, curving shoaling surf arcs & wave-crest SSS glow
+// - Shoreline swash and broken foam in exposed shallows
 // - Biome-specific optics: exposed ocean, sheltered mangrove estuaries, wind-patched lakes, flowing rivers, mirror swamps
 
 const PI: f32 = 3.14159265359;
@@ -20,7 +20,7 @@ struct CameraUniforms {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sky_color: vec4<f32>,       // rgb = sky tint/radiance scale, a = overcast_factor (0..1)
-    ground_color: vec4<f32>,    // rgb = ground bounce tint, a = exposure
+    ground_color: vec4<f32>,    // rgb = ground bounce tint, a = light radius in radians
     landscape_bounds: vec4<f32>,
     water_params: vec4<f32>,    // x = ocean_height_cm, y = wetness_blend, z = style_mode, w = tile_world_cm
     ao_bounds: vec4<f32>,
@@ -318,18 +318,18 @@ fn trace_water_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>, px_cm: f32) -> f
     let shift_a = vec2<f32>(ign_water(gx, gy, 3.0), ign_water(gy * 3 - gx, gx * 2 + gy, 19.3));
     let shift_b = vec2<f32>(ign_water(gx, gy, 11.0), ign_water(gy * 3 - gx, gx * 2 + gy, 29.7));
     let onb = build_sun_onb(sun_dir);
-    let overcast = clamp(cam.sky_color.a, 0.0, 0.95);
-    let half_angle_rad = mix(0.0096, 0.10, overcast);
+    let half_angle_rad = cam.ground_color.a;
 
     var rq: ray_query<vertex_return>;
-    let coarse_overview = px_cm > 160.0;
-    let ray_count: u32 = select(8u, 2u, coarse_overview);
+    // Keep the overview light and respect the fast quality setting on water.
+    let ray_count = select(select(8u, 4u, cam.sun_dir.w <= 4.0), 2u, px_cm > 160.0);
+    let cols = ray_count / 2u;
     var vis_sum = 0.0;
     for (var si: u32 = 0u; si < ray_count; si++) {
-        let cx = si % 4u;
-        let cy = si / 4u;
+        let cx = si % cols;
+        let cy = si / cols;
         let j = fract(shift_a + vec2<f32>(f32(si) * 0.75487766, f32(si) * 0.56984029));
-        let u = vec2<f32>((f32(cx) + j.x) * 0.25, (f32(cy) + j.y) * 0.5);
+        let u = vec2<f32>((f32(cx) + j.x) / f32(cols), (f32(cy) + j.y) * 0.5);
         let r = sqrt(max(u.x, 0.0)) * half_angle_rad;
         let phi = 2.0 * PI * u.y;
         let l_dir = normalize(sun_dir + onb[0] * (r * cos(phi)) + onb[1] * (r * sin(phi)));
@@ -842,49 +842,12 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
     let seabed_z = textureSampleLevel(global_height_tex, clamp_sampler, h_uv, 0.0).r;
     let depth_m = max(0.0, (in.world_pos.z - seabed_z) * 0.01);
 
-    // Smooth 2-ring Gaussian ocean shelf bathymetry + local shoreline gradient (for curving shoaling surf!)
-    var smooth_depth_m = depth_m;
-    var shore_grad = vec2<f32>(0.0, 0.0);
+    var coast = vec2<f32>(0.0, depth_m);
     if (water_kind == 1u) {
-        let r1 = 12000.0 * cam.landscape_bounds.z;
-        let r2 = 28000.0 * cam.landscape_bounds.z;
-        let mn = vec2<f32>(0.0005);
-        let mx = vec2<f32>(0.9995);
-
-        let z_px = min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r1,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        let z_nx = min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r1,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        let z_py = min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0,  r1), mn, mx), 0.0).r, in.world_pos.z);
-        let z_ny = min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0, -r1), mn, mx), 0.0).r, in.world_pos.z);
-        let s1 = z_px + z_nx + z_py + z_ny
-            + min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r1,  r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z)
-            + min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r1,  r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z)
-            + min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r1, -r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z)
-            + min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r1, -r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-
-        var s2 = 0.0;
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r2,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r2,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0,  r2), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0, -r2), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r2,  r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r2,  r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r2, -r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r2, -r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-
-        let avg_z = (s1 * 0.55 + s2 * 0.45) * 0.125;
-        smooth_depth_m = max(0.0, (in.world_pos.z - avg_z) * 0.01);
-
-        // Local seabed slope direction (points offshore from beach into deeper water)
-        let rg = 650.0 * cam.landscape_bounds.z;
-        let gx_p = textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( rg, 0.0), mn, mx), 0.0).r;
-        let gx_n = textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-rg, 0.0), mn, mx), 0.0).r;
-        let gy_p = textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(0.0,  rg), mn, mx), 0.0).r;
-        let gy_n = textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(0.0, -rg), mn, mx), 0.0).r;
-        shore_grad = vec2<f32>(gx_n - gx_p, gy_n - gy_p);
+        coast = coast_sample(h_uv);
     }
-
-    // Coastal wave exposure: sheltered bays & South Delta mangrove estuaries stay calm while exposed coasts surf!
-    let ocean_exposure = select(0.0, smoothstep(1.1, 6.2, smooth_depth_m), water_kind == 1u);
+    let smooth_depth_m = coast.y;
+    let ocean_exposure = smoothstep(0.8, 5.5, smooth_depth_m);
     let is_tidal_river = (water_kind == 4u) && (abs(in.world_pos.z - cam.water_params.x) < 90.0) && (in.world_pos.x < 40000.0);
 
     // Per-biome optical absorption, water body scatter, reflections, caustics & surf tuning
@@ -903,7 +866,7 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
     var refr_boost      = 2.60;
     var rough_sharp     = 0.105;
     var rough_broad     = 0.29;
-    var refl_tilt       = 1.85;
+    var refl_tilt       = 1.15;
 
     if (is_tidal_river) {
         shallow_tint    = vec3<f32>(0.022, 0.136, 0.126);
@@ -989,40 +952,22 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Compute Smooth Aerial Liquid Wave Normals & Swell Crest Energy
+    // 6. Water surface normals and shallow surf
     // -------------------------------------------------------------------------
     var wn = vec3<f32>(0.0, 0.0, 1.0);
-    var crest = 0.0;
+    var surf = 0.0;
     var lake_calm_mirror = 0.0;
 
     if (water_kind == 1u) {
-        let depth_shelter = mix(0.24, 1.0, smoothstep(0.45, 5.5, depth_m));
-        let amp_exp = mix(0.36, 1.0, ocean_exposure);
-        let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.0, 0.72 * depth_shelter * amp_exp, 1.0, 1.0);
+        let ws = coastal_waves(in.world_pos.xy, h_uv, cam.landscape_bounds.zw, px_cm, coast.x, depth_m, ocean_exposure);
         wn = ws.normal;
-        crest = ws.crest * depth_shelter * amp_exp;
-
-        // Soft shore-parallel curving shoaling swell ridges approaching exposed sandy beaches!
-        if (depth_m > 0.08 && depth_m < 4.6 && ocean_exposure > 0.12) {
-            let sg_len = length(shore_grad);
-            if (sg_len > 1.0) {
-                let sg_dir = shore_grad / sg_len;
-                let warp_sh = (fbm2(in.world_pos.xy * 0.0016 + vec2<f32>(6.4, 2.9)) - 0.5) * 3.1;
-                let phase = depth_m * 4.2 + warp_sh;
-                let sh_env = smoothstep(0.10, 0.55, depth_m) * (1.0 - smoothstep(1.9, 4.6, depth_m));
-                let sh_slope = cos(phase) * 0.18 * ocean_exposure * sh_env;
-                let sh_aa = smoothstep(55.0, 14.0, px_cm);
-                wn = normalize(vec3<f32>(wn.x + sg_dir.x * sh_slope * sh_aa, wn.y + sg_dir.y * sh_slope * sh_aa, wn.z));
-                crest = max(crest, pow(0.5 + 0.5 * sin(phase), 3.0) * sh_env * ocean_exposure * 1.05);
-            }
-        }
+        surf = ws.breaker;
     } else if (water_kind == 4u) {
         // Jungle rivers: silky flowing emerald currents + gentle riffles over shallows
         let shallow_chop = mix(1.25, 0.88, smoothstep(0.15, 1.25, depth_m));
         let flow_patch = 0.75 + 0.42 * fbm2(in.world_pos.xy * 0.0012 + vec2<f32>(5.4, 14.8));
         let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.85, 0.62 * shallow_chop * flow_patch, 1.15, 0.35);
         wn = ws.normal;
-        crest = ws.crest * 0.42;
     } else if (water_kind == 2u) {
         // Inland lakes: glassy mirror coves smoothly transitioning into soft breezy cat's-paw ripples
         let wind_patch = smoothstep(0.34, 0.78, fbm2(in.world_pos.xy * 0.00016 + vec2<f32>(7.3, 19.1)));
@@ -1031,19 +976,18 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
         rough_sharp = mix(0.080, 0.112, wind_patch);
         let ws = water_wave_sample(in.world_pos.xy, px_cm, 1.75, lake_amp, 1.05, 0.30);
         wn = ws.normal;
-        crest = ws.crest * 0.20 * wind_patch;
     } else {
         // Bayou swamp: ultra-still dark mirror water with delicate surface-tension micro-ripples
         let ws = water_wave_sample(in.world_pos.xy, px_cm, 2.3, 0.14, 0.95, 0.10);
         wn = ws.normal;
-        crest = 0.0;
     }
 
     // -------------------------------------------------------------------------
     // 7. Hardware RT Area-Sun Shadows on Water Surface & Seabed Caustics
     // -------------------------------------------------------------------------
     var shadow = 1.0;
-    if (!is_pure_ocean && (water_kind != 1u || depth_m < 22.0)) {
+    // A surface shadow is independent of the depth of the seabed.
+    if (!is_pure_ocean) {
         shadow = trace_water_shadow(in.world_pos, l, px_cm);
     }
 
@@ -1127,14 +1071,10 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
         col = mix(col, dw_lit, duckweed_mask);
     }
 
-    // Velvety liquid wave-slope shading + subtle translucent aquamarine subsurface scatter inside backlit swells
+    // Surface shading follows the normal without a separate crest glow.
     let ndl_w = clamp(dot(wn, l), 0.0, 1.0);
     let wave_shade = mix(0.86, 1.16, smoothstep(0.54, 0.90, ndl_w));
     col *= mix(wave_shade, 1.0, duckweed_mask);
-    if (water_kind == 1u) {
-        let sss_crest = smoothstep(0.62, 1.28, crest) * smoothstep(0.56, 0.92, ndl_w) * shadow * (1.0 - overcast * 0.75);
-        col += vec3<f32>(0.009, 0.062, 0.072) * sss_crest * 0.70;
-    }
 
     // -------------------------------------------------------------------------
     // 11. Real Hardware RT Reflections + Physical Fresnel + Silky Liquid Sun Sheen
@@ -1166,28 +1106,20 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
 
     // Restrained dual-lobe GGX liquid sheen: soft warm satin swell highlight + rare delicate close-up shimmer
     let clear_sun_w = shadow * (1.0 - overcast * 0.85) * (1.0 - duckweed_mask);
-    let sparkle_aa = smoothstep(32.0, 8.5, px_cm);
+    let sparkle_aa = 1.0 - smoothstep(8.5, 32.0, px_cm);
     let g_sharp = d_ggx(ndh, rough_sharp) * g_schlick_ggx(ndv, rough_sharp) * sparkle_aa;
     let g_broad = d_ggx(ndh, rough_broad) * g_schlick_ggx(ndv, rough_broad);
     let raw_glint = (g_sharp * 0.00075 + g_broad * 0.0038) * cam.sun_color.rgb * glint_str * clear_sun_w;
-    // Soft liquid rolloff keeps sun highlights natural & silky instead of metallic white foil splatter
-    let sun_glints = raw_glint / (vec3<f32>(1.0) + raw_glint * 1.15);
+    let sun_glints = select(raw_glint / (vec3<f32>(1.0) + raw_glint * 1.15),
+                            ocean_sheen(raw_glint), water_kind == 1u);
 
     // Cool sky-tinted water shadow + Fresnel RT reflection + liquid sun sheen
     let shadow_tint = mix(vec3<f32>(shadow_floor * 0.86, shadow_floor * 0.95, shadow_floor * 1.14), vec3<f32>(1.0), shadow);
     col = mix(col * shadow_tint, refl_res.rgb, fresnel) + sun_glints;
 
     // -------------------------------------------------------------------------
-    // 12. Rare Open-Ocean Wind Whitecaps & Layered Frothy Shoreline Surf / River Froth
+    // 12. Shoreline wash and river foam
     // -------------------------------------------------------------------------
-    if (water_kind == 1u && depth_m > 3.5 && ocean_exposure > 0.35) {
-        let wc_froth = organic_foam_froth(in.world_pos.xy, px_cm);
-        let wc_patch = quintic_noise(in.world_pos.xy * 0.0045 + vec2<f32>(3.7, 9.1));
-        let wc = smoothstep(1.12, 1.48, crest) * smoothstep(0.62, 0.90, wc_patch) * (0.35 + 0.65 * wc_froth) * ocean_exposure * 0.24;
-        let wc_col = vec3<f32>(0.88, 0.95, 1.00) * mix(0.50, 1.0, shadow);
-        col = mix(col, wc_col, wc);
-    }
-
     if (depth_m < foam_dist_m && depth_m > 0.008) {
         let shore_t = 1.0 - depth_m / foam_dist_m;
         let f_macro = fbm2(in.world_pos.xy * 0.0050 + vec2<f32>(1.7, 4.3));
@@ -1200,10 +1132,7 @@ fn fs_water_rt(in: MeshVertOut) -> @location(0) vec4<f32> {
         // Exposed-coast curving shore-parallel breaking surf arcs (automatically calm in sheltered estuaries!)
         var breaker = 0.0;
         if (water_kind == 1u) {
-            let arc_warp = (fbm2(in.world_pos.xy * 0.0016 + vec2<f32>(6.4, 2.9)) - 0.5) * 3.1;
-            let arc_wave = pow(0.5 + 0.5 * sin(depth_m * 4.4 + arc_warp), 5.0);
-            let arc_break = smoothstep(0.32, 0.76, f_macro);
-            breaker = arc_wave * arc_break * smoothstep(0.06, 0.45, shore_t) * (1.0 - smoothstep(0.74, 0.95, shore_t)) * ocean_exposure * 0.86 * (0.40 + 0.60 * froth_tex);
+            breaker = surf * (0.30 + 0.70 * froth_tex) * (0.55 + 0.45 * f_macro);
         } else if (water_kind == 4u) {
             // Crisp shallow river bank & emergent boulder whitewater froth
             breaker = smoothstep(0.30, 0.85, shore_t) * smoothstep(0.38, 0.74, f_macro) * 0.56 * froth_tex;

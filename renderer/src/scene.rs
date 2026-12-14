@@ -262,7 +262,11 @@ pub struct Scene {
 
 impl Scene {
     pub fn load(dir: impl AsRef<Path>, include_grass: bool) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::load_with_progress(dir.as_ref(), include_grass, |_| {})
+    }
+
+    pub fn load_with_progress(dir: &Path, include_grass: bool, report: impl Fn(&str) + Sync) -> Result<Self> {
+        let dir = dir.to_path_buf();
         let manifest_text = std::fs::read_to_string(dir.join("manifest.json"))
             .context("Failed to read manifest.json")?;
         let manifest: SceneManifest =
@@ -292,6 +296,7 @@ impl Scene {
         // Load lossless UE5 GrassField if present (supersedes sparse legacy baked FLAG_IS_GRASS instances!)
         let grass_field_path = dir.join("grass_field.bin");
         let grass_field = if include_grass && grass_field_path.exists() {
+            report("Reading vegetation");
             Some(crate::grass_field::GrassField::load(&grass_field_path)?)
         } else {
             None
@@ -302,15 +307,24 @@ impl Scene {
             "[Scene] Reading bounds for {} static meshes & {} spline meshes...",
             manifest.static_mesh_count, manifest.spline_mesh_count
         );
-        let static_headers: Vec<MeshHeader> = (0..manifest.static_mesh_count)
-            .into_par_iter()
-            .map(|id| read_mesh_header(&dir.join("meshes").join(format!("m_{id:06}.bin"))))
-            .collect();
-        let spline_headers: Vec<MeshHeader> = (0..manifest.spline_mesh_count)
-            .into_par_iter()
-            .map(|id| read_mesh_header(&dir.join("splines").join(format!("s_{id:06}.bin"))))
-            .collect();
+        let total = manifest.static_mesh_count + manifest.spline_mesh_count;
+        let done = std::sync::atomic::AtomicU32::new(0);
+        let headers = |folder: &str, prefix: &str, count: u32| {
+            let folder = dir.join(folder);
+            (0..count).into_par_iter().map(|id| {
+                let header = read_mesh_header(&folder.join(format!("{prefix}_{id:06}.bin")));
+                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n % (total / 100).max(1) == 0 || n == total {
+                    report(&format!("Reading meshes  {n} / {total}"));
+                }
+                header
+            }).collect::<Vec<_>>()
+        };
+        report("Reading mesh bounds");
+        let static_headers = headers("meshes", "m", manifest.static_mesh_count);
+        let spline_headers = headers("splines", "s", manifest.spline_mesh_count);
 
+        report("Indexing objects");
         // Build 128x128 spatial index over all instances
         let grid_min_x = manifest.world_min[0] - 50_000.0;
         let grid_min_y = manifest.world_min[1] - 50_000.0;
@@ -644,6 +658,9 @@ impl Scene {
             return None;
         }
 
+        // Use the same world grid for overlapping raster and ray patches.
+        let gx0 = gx0 / step * step;
+        let gy0 = gy0 / step * step;
         let mut xs: Vec<usize> = (gx0..=gx1).step_by(step).collect();
         if *xs.last().unwrap() != gx1 {
             xs.push(gx1);
@@ -716,6 +733,52 @@ impl Scene {
     }
 
     /// Queries all unique instances whose world AABB overlaps [min_x..max_x] x [min_y..max_y].
+    fn cell_bounds(&self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> [usize; 4] {
+        let x = |v: f32| (((v - self.grid_min_x) * self.grid_inv_cell_x) as usize).min(SPATIAL_GRID_RES - 1);
+        let y = |v: f32| (((v - self.grid_min_y) * self.grid_inv_cell_y) as usize).min(SPATIAL_GRID_RES - 1);
+        [x(min_x), y(min_y), x(max_x), y(max_y)]
+    }
+
+    // A cheap density proxy. Overlapping meshes count once per intersected cell.
+    pub fn instance_density(&self, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> f32 {
+        let [x0, y0, x1, y1] = self.cell_bounds(min_x, min_y, max_x, max_y);
+        let mut count = 0;
+        for y in y0..=y1 {
+            let row = y * SPATIAL_GRID_RES;
+            count += self.opaque_cells[row + x0..=row + x1].iter().map(Vec::len).sum::<usize>();
+        }
+        count as f32 / ((x1 - x0 + 1) * (y1 - y0 + 1)) as f32
+    }
+
+    fn candidate_ids<'a>(
+        rows: impl Iterator<Item = &'a Vec<u32>> + Clone, instances: usize,
+    ) -> Vec<u32> {
+        let count: usize = rows.clone().map(Vec::len).sum();
+        let mut raw = Vec::with_capacity(count.min(instances));
+        // Large forest and overview queries used to sort millions of duplicate IDs.
+        // A bit set keeps the same deterministic order in one pass over the cells.
+        let words = instances.div_ceil(64);
+        if count >= 16_384 && words <= count * 4 {
+            let mut hits = vec![0u64; words];
+            for &id in rows.flatten() {
+                hits[id as usize / 64] |= 1 << (id % 64);
+            }
+            for (i, mut word) in hits.into_iter().enumerate() {
+                while word != 0 {
+                    raw.push(i as u32 * 64 + word.trailing_zeros());
+                    word &= word - 1;
+                }
+            }
+        } else {
+            for cell in rows {
+                raw.extend_from_slice(cell);
+            }
+            raw.sort_unstable();
+            raw.dedup();
+        }
+        raw
+    }
+
     pub fn query_instances(
         &self,
         min_x: f32,
@@ -724,30 +787,17 @@ impl Scene {
         max_y: f32,
         water: bool,
     ) -> Vec<u32> {
-        let cx0 = (((min_x - self.grid_min_x) * self.grid_inv_cell_x).floor() as isize)
-            .clamp(0, (SPATIAL_GRID_RES - 1) as isize) as usize;
-        let cx1 = (((max_x - self.grid_min_x) * self.grid_inv_cell_x).floor() as isize)
-            .clamp(0, (SPATIAL_GRID_RES - 1) as isize) as usize;
-        let cy0 = (((min_y - self.grid_min_y) * self.grid_inv_cell_y).floor() as isize)
-            .clamp(0, (SPATIAL_GRID_RES - 1) as isize) as usize;
-        let cy1 = (((max_y - self.grid_min_y) * self.grid_inv_cell_y).floor() as isize)
-            .clamp(0, (SPATIAL_GRID_RES - 1) as isize) as usize;
-
+        let [cx0, cy0, cx1, cy1] = self.cell_bounds(min_x, min_y, max_x, max_y);
         let cells = if water {
             &self.water_cells
         } else {
             &self.opaque_cells
         };
-        let mut raw = Vec::new();
-        for cy in cy0..=cy1 {
+        let rows = (cy0..=cy1).flat_map(|cy| {
             let row = cy * SPATIAL_GRID_RES;
-            for cx in cx0..=cx1 {
-                raw.extend_from_slice(&cells[row + cx]);
-            }
-        }
-        raw.sort_unstable();
-        raw.dedup();
-
+            &cells[row + cx0..=row + cx1]
+        });
+        let mut raw = Self::candidate_ids(rows, self.instances().len());
         // Exact AABB refinement
         let insts = self.instances();
         raw.retain(|&idx| {
@@ -1040,6 +1090,9 @@ impl Scene {
             return None;
         }
 
+        // Use the same world grid for overlapping raster and ray patches.
+        let gx0 = gx0 / step * step;
+        let gy0 = gy0 / step * step;
         let mut xs: Vec<usize> = (gx0..=gx1).step_by(step).collect();
         if *xs.last().unwrap() != gx1 {
             xs.push(gx1);
@@ -1385,6 +1438,14 @@ fn read_texture_file(path: &Path) -> Result<LoadedTextureData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_queries_match_sorted_unique_ids_across_cell_boundaries() {
+        let dense = vec![vec![128, 0, 64, 63, 65, 64].repeat(3000), vec![64, 1, 127]];
+        let reference = vec![0, 1, 63, 64, 65, 127, 128];
+        assert_eq!(super::Scene::candidate_ids(dense.iter(), 129), reference);
+        assert_eq!(super::Scene::candidate_ids(dense.iter(), 8_000_000), reference);
+    }
 
     #[test]
     fn subdivide_mesh_uniform_4x_is_watertight_and_quadruples_tris() {

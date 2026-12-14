@@ -122,6 +122,7 @@ public sealed class WorldExtractor
             Console.WriteLine($"[Extract] World Partition: {cellPaths.Count:N0} gameplay cells ({hlodSkipped:N0} HLOD cells skipped).");
 
             // 3. Extract PersistentLevel actors (Ocean, Lakes, Swamps, Rivers, Mud, Beaches, static/BP props; skipping WorldPartitionHLOD)
+            Program.Progress("Collecting water and structures");
             Console.WriteLine("[Extract] Processing PersistentLevel (water bodies, rivers, mud, beaches, persistent props)...");
             ExtractExportsFromPackage(mainExports, registry, isPersistentLevel: true);
 
@@ -139,6 +140,7 @@ public sealed class WorldExtractor
 
             for (int i = 0; i < targetCells; i++)
             {
+                Program.Progress("Processing map cells", i, targetCells);
                 var normPath = NormalizeMapPath(cellPaths[i]);
                 try
                 {
@@ -173,6 +175,7 @@ public sealed class WorldExtractor
                 }
             }
 
+            Program.Progress("Saving scene data", step: 3);
             IncStat("wp_cells_processed", (ulong)cellsProcessed);
             IncStat("wp_cells_failed", (ulong)cellsFailed);
             IncStat("nanite_fallbacks", registry.NaniteFallbackUsed);

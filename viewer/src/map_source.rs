@@ -2,6 +2,14 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) const DEPTH_FILES: [&str; 5] = [
+    "depth_4096.png",
+    "depth_8192.png",
+    "depth_2048.png",
+    "depth_16384.png",
+    "depth_32768.png",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyramidLevelMeta {
     pub z: u32,
@@ -12,6 +20,10 @@ pub struct PyramidLevelMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PyramidManifest {
+    #[serde(default)]
+    pub render_revision: u32,
+    #[serde(default)]
+    pub tile_settings: Option<crate::appearance::TileSettings>,
     pub map_path: String,
     pub grid: u32,
     pub tile_size: u32,
@@ -156,19 +168,22 @@ impl MapSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         if p.is_file() {
-            let (w, h) = probe_image_dims(p)?;
-            let name = p
+            let (w, h, bounds) = probe_image(p)?;
+            let mut name = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Map")
                 .to_string();
+            if bounds.is_some() && w.max(h) > 8192 {
+                name.push_str(" (4K preview)");
+            }
             let ext = p
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("png")
                 .to_ascii_lowercase();
             let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            let span_cm = 1_219_200.0f32;
+            let [x0, y0, x1, y1] = bounds.unwrap_or([-609_600., -609_600., 609_600., 609_600.]);
             return Ok(Self {
                 root: p.parent().unwrap_or(Path::new(".")).to_path_buf(),
                 layout: MapLayout::SingleImage,
@@ -178,10 +193,10 @@ impl MapSource {
                 max_zoom: 0,
                 total_width: w,
                 total_height: h,
-                cm_per_pixel: span_cm / w.max(1) as f32,
+                cm_per_pixel: (x1 - x0) / w.max(1) as f32,
                 format: ext,
-                world_min: [-609_600.0, -609_600.0],
-                world_max: [609_600.0, 609_600.0],
+                world_min: [x0, y0],
+                world_max: [x1, y1],
                 total_bytes: sz,
                 single_file: Some(p.to_path_buf()),
                 is_live_blueprint: false,
@@ -252,8 +267,10 @@ impl MapSource {
             });
         }
 
-        // Fallback: check overview.png or preview PNGs in directory
-        for candidate in ["overview.png", "preview_4096.png", "preview_2048.png"] {
+        for candidate in ["overview.png", "preview_4096.png", "preview_2048.png"]
+            .into_iter()
+            .chain(DEPTH_FILES)
+        {
             let cp = p.join(candidate);
             if cp.exists() {
                 return Self::open(cp);
@@ -261,7 +278,7 @@ impl MapSource {
         }
 
         bail!(
-            "No pyramid_manifest.json, render_manifest.json, or preview PNG found in {}",
+            "No pyramid_manifest.json, render_manifest.json, preview or depth PNG found in {}",
             p.display()
         )
     }
@@ -317,6 +334,10 @@ impl MapSource {
     }
 
     pub fn overview_path(&self) -> Option<PathBuf> {
+        // A depth image may sit alongside a color pyramid in the same folder.
+        if self.layout == MapLayout::SingleImage {
+            return self.single_file.clone();
+        }
         let ov = self.root.join("overview.png");
         if ov.is_file() {
             return Some(ov);
@@ -376,7 +397,7 @@ pub fn read_scene_world_bounds(scene_dir: &Path) -> Option<([f32; 2], [f32; 2], 
     Some(([x0, y0], [x0 + span, y0 + span], map_path))
 }
 
-fn probe_image_dims(path: &Path) -> Result<(u32, u32)> {
+fn probe_image(path: &Path) -> Result<(u32, u32, Option<[f32; 4]>)> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -387,15 +408,55 @@ fn probe_image_dims(path: &Path) -> Result<(u32, u32)> {
         let decoder = png::Decoder::new(file);
         let reader = decoder.read_info()?;
         let info = reader.info();
-        return Ok((info.width, info.height));
+        #[derive(Deserialize)]
+        struct DepthMetadata {
+            bounds_cm: [f32; 4],
+        }
+        let bounds = info.uncompressed_latin1_text.iter()
+            .find(|field| field.keyword == "SurfaceDepth")
+            .and_then(|field| serde_json::from_str::<DepthMetadata>(&field.text).ok())
+            .map(|meta| meta.bounds_cm)
+            .filter(|[x0, y0, x1, y1]| x1 > x0 && y1 > y0);
+        return Ok((info.width, info.height, bounds));
     }
+    // Decode inside the worker that owns this tile. Nested global Rayon
+    // jobs would bypass Studio's limit on concurrent work.
     let img = jxl_oxide::JxlImage::builder()
+        .pool(jxl_oxide::JxlThreadPool::none())
         .open(path)
         .map_err(|e| anyhow::anyhow!("JXL probe failed for {}: {e}", path.display()))?;
-    Ok((img.width(), img.height()))
+    Ok((img.width(), img.height(), None))
 }
 
-/// Pure-Rust decode of a JXL or PNG image directly into tightly packed RGBA8 for instant wgpu upload.
+// Large depth maps don't fit a single Studio texture. Average rows on the
+// decode worker, keeping the original dimensions and bounds in MapSource.
+fn depth_preview(mut reader: png::Reader<impl std::io::Read>) -> Result<(u32, u32, Vec<u8>)> {
+    let (w, h) = reader.info().size();
+    let step = w.max(h).div_ceil(4096);
+    let (pw, ph) = (w.div_ceil(step), h.div_ceil(step));
+    let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
+    let mut sums = vec![0u64; pw as usize];
+    for y in (0..h).step_by(step as usize) {
+        let rows = step.min(h - y);
+        sums.fill(0);
+        for _ in 0..rows {
+            let row = reader.next_row()?.context("Incomplete depth map")?;
+            for (sum, group) in sums.iter_mut().zip(row.data().chunks(step as usize)) {
+                *sum += group.iter().map(|&v| u64::from(v)).sum::<u64>();
+            }
+        }
+        for (x, sum) in sums.iter().enumerate() {
+            let cols = step.min(w - x as u32 * step);
+            let count = u64::from(rows) * u64::from(cols);
+            let v = ((sum + count / 2) / count) as u8;
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    reader.finish()?;
+    Ok((pw, ph, rgba))
+}
+
+/// Decode a JXL or PNG image into tightly packed RGBA8 for display.
 pub fn decode_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let ext = path
         .extension()
@@ -405,8 +466,19 @@ pub fn decode_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     if ext == "png" {
         let file = std::fs::File::open(path)
             .with_context(|| format!("Failed to open {}", path.display()))?;
-        let decoder = png::Decoder::new(file);
+        let mut decoder = png::Decoder::new(file);
+        // Only the display copy is reduced to 8 bits. The exported file stays 16-bit.
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info()?;
+        let info = reader.info();
+        if info.width.max(info.height) > 8192
+            && reader.output_color_type() == (png::ColorType::Grayscale, png::BitDepth::Eight)
+        {
+            if info.interlaced || info.animation_control.is_some() {
+                bail!("Large depth previews require a non-interlaced, single-frame PNG");
+            }
+            return depth_preview(reader);
+        }
         let mut buf = vec![0u8; reader.output_buffer_size()];
         let info = reader.next_frame(&mut buf)?;
         let bytes = &buf[..info.buffer_size()];
@@ -440,7 +512,10 @@ pub fn decode_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
         return Ok((w, h, rgba));
     }
 
+    // Decode inside the worker that owns this tile. Nested global Rayon
+    // jobs would bypass Studio's limit on concurrent work.
     let img = jxl_oxide::JxlImage::builder()
+        .pool(jxl_oxide::JxlThreadPool::none())
         .open(path)
         .map_err(|e| anyhow::anyhow!("Failed to open JXL {}: {e}", path.display()))?;
     let w = img.width();
@@ -471,4 +546,74 @@ pub fn decode_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
         }
     }
     Ok((w, h, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_depth_maps_keep_full_coordinates_with_a_bounded_preview() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("studio_wide_depth_{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        for w in [16384u32, 32768] {
+            // A thin strip exercises the real preview ratios without a full-size render.
+            let step = w / 4096;
+            let h = step + 1;
+            let dir = root.join(format!("output/test_{w}"));
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("depth_{w}.png"));
+            let mut encoder = png::Encoder::new(std::fs::File::create(&path)?, w, h);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            encoder.add_text_chunk("SurfaceDepth".into(), r#"{"bounds_cm":[0,0,500,25]}"#.into())?;
+            let mut writer = encoder.write_header()?;
+            let mut pixels = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if y == step { 255 } else if x % step == 0 { 128 } else { 0 };
+                    pixels.extend_from_slice(&[v, 42]);
+                }
+            }
+            writer.write_image_data(&pixels)?;
+            writer.finish()?;
+            assert!(crate::discovery::scan_map_sources(&root).contains(&path));
+            let source = MapSource::open(&dir)?;
+            assert_eq!(source.overview_path().as_ref(), Some(&path));
+            assert_eq!(source.map_px_to_world_cm(w.into(), h.into()), (500., 25.));
+            let (pw, ph, rgba) = decode_rgba8(&path)?;
+            assert_eq!((pw, ph), (4096, 2));
+            let g = (128 / step) as u8;
+            assert_eq!(rgba, [[g, g, g, 255].repeat(4096), vec![255; 4096 * 4]].concat());
+        }
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn depth_image_uses_its_own_bounds_and_overview_and_displays_high_bytes() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("studio_depth_{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let dir = root.join("output/test");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("overview.png"), [])?;
+        let path = dir.join("depth_4096.png");
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path)?, 2, 2);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.add_text_chunk("SurfaceDepth".into(), r#"{"bounds_cm":[-50,-100,150,100],"no_data":0}"#.into())?;
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&[0, 0, 10, 255, 128, 42, 255, 255])?;
+        writer.finish()?;
+        assert!(crate::discovery::scan_map_sources(&root).contains(&path));
+        let source = MapSource::open(&path)?;
+        assert_eq!(source.overview_path().as_ref(), Some(&path));
+        assert_eq!(source.map_px_to_world_cm(0., 0.), (-50., -100.));
+        assert_eq!(source.map_px_to_world_cm(2., 2.), (150., 100.));
+        let (w, h, pixels) = decode_rgba8(&path)?;
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(pixels, [0, 10, 128, 255].map(|v| [v, v, v, 255]).concat());
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 }

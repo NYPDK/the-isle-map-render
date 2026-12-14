@@ -1,4 +1,4 @@
-use crate::map_source::{MapSource, decode_rgba8};
+use crate::map_source::{MapLayout, MapSource, decode_rgba8};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -17,14 +17,12 @@ struct DecodeReq {
     key: TileKey,
     path: PathBuf,
     generation: u64,
-    priority: bool,
     source_epoch: u64,
 }
 
 struct DecodeResp {
     key: TileKey,
     mips: Option<Vec<(u32, u32, Vec<u8>)>>, // Full RGBA8 mip chain (mip 0..N); None => missing/error
-    replace: bool,
     source_epoch: u64,
 }
 
@@ -79,6 +77,7 @@ pub struct GpuTile {
 
 pub struct TileCache {
     source: MapSource,
+    image_overview: Option<(u32, u32, Vec<u8>)>,
     tile_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
 
@@ -89,7 +88,11 @@ pub struct TileCache {
     req_tx: Sender<DecodeReq>,
     resp_rx: Receiver<DecodeResp>,
     generation: Arc<AtomicU64>,
-    source_epoch: u64,
+    source_epoch: Arc<AtomicU64>,
+    // A compact sheet of confirmed leaf tiles for the live full-map view.
+    pub live_overview: Option<GpuTile>,
+    live_keys: HashSet<TileKey>,
+    overview_only: bool,
 
     used_bytes: u64,
     budget_bytes: u64,
@@ -136,57 +139,42 @@ impl TileCache {
             ],
         });
 
-        let (req_tx, req_rx) = crossbeam_channel::bounded::<DecodeReq>(96);
-        let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<DecodeResp>();
+        let (req_tx, req_rx) = crossbeam_channel::bounded::<DecodeReq>(16);
+        // A single 4K RGBA tile with mips takes about 85 MiB.
+        let (resp_tx, resp_rx) = crossbeam_channel::bounded::<DecodeResp>(2);
+        let source_epoch = Arc::new(AtomicU64::new(1));
         let generation = Arc::new(AtomicU64::new(1));
 
-        let n_workers = decode_threads.clamp(2, 8);
+        let n_workers = decode_threads.clamp(1, 8);
         for _ in 0..n_workers {
             let rx = req_rx.clone();
             let tx = resp_tx.clone();
             let gen_ctr = Arc::clone(&generation);
+            let epoch = Arc::clone(&source_epoch);
             std::thread::spawn(move || {
                 while let Ok(req) = rx.recv() {
-                    // Drop stale requests from rapid zooming unless root overview z<=2 or live priority tile
-                    if !req.priority
-                        && req.key.z > 2
-                        && req.generation + 4 < gen_ctr.load(Ordering::Relaxed)
+                    if req.source_epoch != epoch.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let stale =
+                        req.key.z > 2 && req.generation + 1 < gen_ctr.load(Ordering::Relaxed);
+                    let mips = if stale {
+                        None
+                    } else {
+                        decode_rgba8(&req.path)
+                            .ok()
+                            .filter(|(w, h, _)| *w > 0 && *h > 0)
+                            .map(|(w, h, rgba)| build_rgba8_mip_chain(w, h, rgba))
+                    };
+                    if tx
+                        .send(DecodeResp {
+                            key: req.key,
+                            mips,
+                            source_epoch: req.source_epoch,
+                        })
+                        .is_err()
                     {
-                        let _ = tx.send(DecodeResp {
-                            key: req.key,
-                            mips: None,
-                            replace: false,
-                            source_epoch: req.source_epoch,
-                        });
-                        continue;
-                    }
-                    if !req.path.is_file() {
-                        let _ = tx.send(DecodeResp {
-                            key: req.key,
-                            mips: None,
-                            replace: req.priority,
-                            source_epoch: req.source_epoch,
-                        });
-                        continue;
-                    }
-                    match decode_rgba8(&req.path) {
-                        Ok((w, h, rgba)) if w > 0 && h > 0 => {
-                            let mips = build_rgba8_mip_chain(w, h, rgba);
-                            let _ = tx.send(DecodeResp {
-                                key: req.key,
-                                mips: Some(mips),
-                                replace: req.priority,
-                                source_epoch: req.source_epoch,
-                            });
-                        }
-                        _ => {
-                            let _ = tx.send(DecodeResp {
-                                key: req.key,
-                                mips: None,
-                                replace: req.priority,
-                                source_epoch: req.source_epoch,
-                            });
-                        }
+                        break;
                     }
                 }
             });
@@ -194,6 +182,7 @@ impl TileCache {
 
         Self {
             source,
+            image_overview: None,
             tile_bgl,
             sampler,
             resident: HashMap::new(),
@@ -202,7 +191,10 @@ impl TileCache {
             req_tx,
             resp_rx,
             generation,
-            source_epoch: 1,
+            source_epoch,
+            live_overview: None,
+            live_keys: HashSet::new(),
+            overview_only: false,
             used_bytes: 0,
             budget_bytes: budget_mb * 1024 * 1024,
             frame_tick: 0,
@@ -230,7 +222,11 @@ impl TileCache {
     /// Switches the active map source cleanly, releasing old GPU tile textures.
     pub fn set_source(&mut self, new_source: MapSource) {
         self.source = new_source;
-        self.source_epoch += 1;
+        self.image_overview = None;
+        self.source_epoch.fetch_add(1, Ordering::Relaxed);
+        self.live_overview = None;
+        self.live_keys.clear();
+        self.overview_only = false;
         for (_, old) in self.resident.drain() {
             old.texture.destroy();
         }
@@ -240,35 +236,76 @@ impl TileCache {
         self.bump_zoom_generation();
     }
 
-    /// Invalidates any existing/missing cache entry at `key` and immediately queues a
-    /// high-priority decode of the freshly rendered tile so it drops in live!
-    pub fn invalidate_and_reload(&mut self, key: TileKey, explicit_path: Option<PathBuf>) {
+    // Tile events can arrive in bursts of thousands on resume. Leave the
+    // actual request to the visible region pass, including when following.
+    pub fn invalidate(&mut self, key: TileKey) {
         self.missing.remove(&key);
-        self.in_flight.remove(&key);
+        self.live_keys.remove(&key);
         if let Some(old) = self.resident.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.bytes);
             old.texture.destroy();
         }
-        let path = explicit_path
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| self.source.tile_path(key.z, key.x, key.y));
-        if !path.is_file() {
-            return;
+    }
+
+    pub fn set_live_detail(&mut self, visible: u64, zoom: f64) {
+        let side = self.source.tile_size as u64;
+        let full_bytes = visible * side * side * 16 / 3;
+        self.overview_only = zoom * (side as f64) < 256.0 || full_bytes > self.budget_bytes * 3 / 4;
+    }
+
+    fn update_live_overview(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: TileKey,
+        mips: &[(u32, u32, Vec<u8>)],
+    ) -> bool {
+        let grid = self.source.grid;
+        if key.z != self.source.max_zoom || key.x >= grid || key.y >= grid {
+            return false;
         }
-        let cur_gen = self.generation.load(Ordering::Relaxed);
-        if self
-            .req_tx
-            .try_send(DecodeReq {
-                key,
-                path,
-                generation: cur_gen,
-                priority: true,
-                source_epoch: self.source_epoch,
-            })
-            .is_ok()
-        {
-            self.in_flight.insert(key);
+        let limit = (3072 / grid).clamp(32, 256);
+        let Some((side, _, data)) = mips.iter().find(|(w, h, _)| w == h && *w <= limit) else {
+            return false;
+        };
+        let side = *side;
+        let dim = side * grid;
+        if dim > device.limits().max_texture_dimension_2d {
+            return false;
         }
+        if self.live_overview.is_none() {
+            // WebGPU initializes the unwritten part to transparent black.
+            self.live_overview = Some(self.standalone_tile(device, queue, dim, dim, None));
+        }
+        let sheet = self.live_overview.as_ref().unwrap();
+        if sheet.texture.width() != dim {
+            return false;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &sheet.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: key.x * side,
+                    y: key.y * side,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side * 4),
+                rows_per_image: Some(side),
+            },
+            wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.live_keys.insert(key);
+        true
     }
 
     /// Uploads a standalone RGBA8 texture (such as the dimmed live-render overview backdrop)
@@ -280,6 +317,17 @@ impl TileCache {
         width: u32,
         height: u32,
         rgba: &[u8],
+    ) -> GpuTile {
+        self.standalone_tile(device, queue, width, height, Some(rgba))
+    }
+
+    fn standalone_tile(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: Option<&[u8]>,
     ) -> GpuTile {
         let tex_bytes = (width as u64) * (height as u64) * 4;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -296,25 +344,27 @@ impl TileCache {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        if let Some(rgba) = rgba {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("backdrop_bg"),
@@ -376,7 +426,7 @@ impl TileCache {
             let Ok(resp) = self.resp_rx.try_recv() else {
                 break;
             };
-            if resp.source_epoch != self.source_epoch {
+            if resp.source_epoch != self.source_epoch.load(Ordering::Relaxed) {
                 continue;
             }
             self.in_flight.remove(&resp.key);
@@ -394,15 +444,28 @@ impl TileCache {
             if mips.is_empty() || mips[0].0 == 0 || mips[0].1 == 0 {
                 continue;
             }
-            if !resp.replace && self.resident.contains_key(&resp.key) {
+            if self.resident.contains_key(&resp.key) {
                 continue;
             }
 
-            self.insert_rgba_mips(device, queue, resp.key, &mips, resp.replace);
+            let in_overview = self.source.is_live_blueprint
+                && self.update_live_overview(device, queue, resp.key, &mips);
+            if !in_overview || !self.overview_only {
+                self.insert_rgba_mips(device, queue, resp.key, &mips, false);
+            }
+            // A single image is already decoded in full by the worker. Reuse its
+            // small mip for both overviews instead of decoding it again on the UI thread.
+            if self.source.layout == MapLayout::SingleImage {
+                self.image_overview = mips.into_iter().find(|(w, h, _)| *w <= 512 && *h <= 512);
+            }
             uploaded += 1;
             any_change = true;
         }
         any_change
+    }
+
+    pub fn take_image_overview(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.image_overview.take()
     }
 
     fn insert_rgba_mips(
@@ -492,6 +555,9 @@ impl TileCache {
     }
 
     pub fn request(&mut self, key: TileKey) {
+        if self.overview_only && self.live_keys.contains(&key) {
+            return;
+        }
         if self.resident.contains_key(&key)
             || self.in_flight.contains(&key)
             || self.missing.contains(&key)
@@ -499,6 +565,9 @@ impl TileCache {
             if let Some(t) = self.resident.get_mut(&key) {
                 t.last_used = self.frame_tick;
             }
+            return;
+        }
+        if self.req_tx.is_full() {
             return;
         }
         let path = self.source.tile_path(key.z, key.x, key.y);
@@ -513,8 +582,7 @@ impl TileCache {
                 key,
                 path,
                 generation: cur_gen,
-                priority: false,
-                source_epoch: self.source_epoch,
+                source_epoch: self.source_epoch.load(Ordering::Relaxed),
             })
             .is_ok()
         {
@@ -534,10 +602,14 @@ impl TileCache {
         self.resident.get(&key)
     }
 
+    pub fn pending(&self) -> bool {
+        !self.in_flight.is_empty() || !self.req_tx.is_empty() || !self.resp_rx.is_empty()
+    }
+
     pub fn stats(&self) -> (usize, u64, usize) {
         (
             self.resident.len(),
-            self.used_bytes / (1024 * 1024),
+            (self.used_bytes + self.live_overview.as_ref().map_or(0, |t| t.bytes)) / (1024 * 1024),
             self.in_flight.len(),
         )
     }
@@ -556,5 +628,62 @@ impl TileCache {
                 old.texture.destroy();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a software Vulkan adapter"]
+    fn overview_promotes_visible_tiles_and_resets_on_switch() -> anyhow::Result<()> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .expect("software Vulkan adapter");
+        assert_eq!(adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default(), None))?;
+        let root = std::env::temp_dir().join(format!("live-cache-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let source =
+            MapSource::blueprint_live(root.clone(), "test", 2, 64, "png", [0.; 2], [1.; 2]);
+        let mut cache = TileCache::new(&device, source.clone(), 32, 1);
+        let _pipeline = crate::create_tile_pipeline(
+            &device,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            cache.tile_bind_group_layout(),
+        );
+        let key = TileKey { z: 1, x: 1, y: 1 };
+        let path = source.tile_path(key.z, key.x, key.y);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        crate::encode::save_png_rgb8(&path, &[150; 64 * 64 * 3], 64, 64)?;
+        for zoom in [0.1, 5.0] {
+            cache.set_live_detail(1, zoom);
+            cache.request(key);
+            let start = Instant::now();
+            while !cache.pump_uploads(&device, &queue, 1) {
+                assert!(start.elapsed().as_secs() < 5, "decode timed out");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(cache.live_keys.contains(&key));
+            assert_eq!(cache.live_overview.as_ref().unwrap().texture.width(), 128);
+            assert_eq!(cache.get(key).is_some(), zoom > 1.0);
+            cache.request(key);
+            assert!(!cache.pending());
+        }
+        queue.submit([]);
+        device.poll(wgpu::Maintain::Wait);
+        cache.set_source(source);
+        assert!(cache.live_overview.is_none() && cache.live_keys.is_empty());
+        assert!(cache.get(key).is_none());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

@@ -1,12 +1,19 @@
 #![allow(dead_code)]
 
+#[path = "../../shared/appearance.rs"]
+mod appearance;
+use appearance::{Appearance, LightingPreset, RenderStyle};
+
 mod encode;
+mod forecast;
 mod gpu_cache;
 mod grass_field;
+mod lighting_preview;
 mod renderer;
 mod rt_pipeline;
 mod rt_scene;
 mod scene;
+mod shaders;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -45,46 +52,11 @@ fn emit_event(enabled: bool, payload: serde_json::Value) {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum LightingPreset {
-    /// Calibrated midday tropical daylight matching Gateway reference renders
-    Reference,
-    /// Low warm amber golden-hour sun with long sculptural shadows and glowing waves
-    #[value(name = "golden_hour", alias = "golden-hour")]
-    GoldenHour,
-    /// Sculptural mid-low afternoon sun with crisp contrast and deep cobalt sea
-    Dramatic,
-    /// Soft diffused coastal overcast lighting with subtle shadows
-    Overcast,
-}
-
-impl LightingPreset {
-    fn defaults(self) -> (f32, f32, f32, f32, [f32; 3], f32, f32) {
-        // (sun_elevation, sun_azimuth, exposure, saturation, sun_color, overcast_factor, sun_half_angle)
-        match self {
-            LightingPreset::Reference => (47.0, 225.0, 1.82, 1.06, [9.60, 8.95, 7.65], 0.0, 0.55),
-            LightingPreset::GoldenHour => (19.0, 240.0, 2.08, 1.12, [12.40, 7.20, 3.85], 0.0, 0.75),
-            LightingPreset::Dramatic => (28.0, 215.0, 1.94, 1.08, [10.80, 8.50, 6.20], 0.0, 0.60),
-            LightingPreset::Overcast => (56.0, 225.0, 1.98, 0.96, [4.10, 4.35, 4.65], 0.78, 5.50),
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum BoundsMode {
     /// Full landscape square (Gateway: 12.192 x 12.192 km)
     Full,
     /// Tight island footprint + 400m coastal water margin (maximizes resolution on land!)
     Land,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum RenderStyle {
-    /// Realistic lit satellite view (PBR + directional sun shadows + depth water)
-    Realistic,
-    /// Clean unlit albedo
-    Unlit,
-    /// Realistic lit + topographic elevation contours (25m/100m)
-    Topographic,
 }
 
 #[derive(Parser, Debug)]
@@ -137,7 +109,11 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = RenderStyle::Realistic)]
     style: RenderStyle,
 
-    /// Lighting & atmosphere preset (reference, golden_hour, dramatic, overcast)
+    /// Complete Studio style as JSON, including custom lighting and palette
+    #[arg(long, value_parser = Appearance::parse)]
+    look: Option<Appearance>,
+
+    /// Lighting and atmosphere preset
     #[arg(long, value_enum, default_value_t = LightingPreset::Reference)]
     preset: LightingPreset,
 
@@ -193,9 +169,19 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     skip_pyramid_build: bool,
 
+    /// Stream small lighting samples for Studio over stdin and stdout
+    #[arg(long, hide = true, conflicts_with_all = ["preview", "depth_map", "pyramid", "tiles", "build_pyramid", "list_devices"])]
+    lighting_preview: bool,
+
     /// Render a single whole-map preview PNG at this dimension (e.g. 2048 or 4096) and exit
     #[arg(long)]
     preview: Option<u32>,
+
+    /// Export a 16-bit visible surface depth PNG (2048, 4096, 8192, 16384 or 32768 pixels)
+    #[arg(long, num_args = 0..=1, default_missing_value = "4096",
+        value_parser = renderer::depth::parse_size,
+        conflicts_with_all = ["preview", "pyramid", "build_pyramid", "tiles", "list_devices"])]
+    depth_map: Option<u32>,
 
     /// Optional tile filter: "x,y" for one tile, or "x0,y0..x1,y1" inclusive subrange
     #[arg(long)]
@@ -217,7 +203,11 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     build_pyramid: bool,
 
-    /// Number of parallel background CPU encoder threads (default 10; keeps GPU 100% fed during pyramid renders!)
+    /// Pace GPU submissions and limit CPU work to keep the desktop responsive.
+    #[arg(long)]
+    interactive: bool,
+
+    /// Number of background CPU encoder threads (capped at two in interactive mode).
     #[arg(long, default_value_t = 10)]
     encode_threads: usize,
 }
@@ -232,6 +222,10 @@ struct PyramidLevelJson {
 
 #[derive(Serialize, Deserialize)]
 struct PyramidManifestJson {
+    #[serde(default)]
+    render_revision: u32,
+    #[serde(default)]
+    tile_settings: Option<appearance::TileSettings>,
     map_path: String,
     grid: u32,
     tile_size: u32,
@@ -273,6 +267,44 @@ struct RenderManifestJson {
     tiles: Vec<TileInfoJson>,
 }
 
+// Major steps are preparation (1), rendering (2) and output (3).
+fn emit_stage(enabled: bool, step: u8, name: &str, completed: u32, total: u32) {
+    if enabled {
+        emit_event(true, serde_json::json!({
+            "event": "stage", "step": step, "name": name, "completed": completed, "total": total,
+        }));
+    }
+}
+
+fn render_settings(cli: &Cli) -> RenderSettings {
+    let mut look = cli.look.unwrap_or_else(|| Appearance::new(cli.style, cli.preset));
+    let light = &mut look.light;
+    light.elevation = cli.sun_elevation.unwrap_or(light.elevation);
+    light.azimuth = cli.sun_azimuth.unwrap_or(light.azimuth);
+    light.exposure = cli.exposure.unwrap_or(light.exposure);
+    light.saturation = cli.saturation.unwrap_or(light.saturation);
+    light.softness = cli.sun_half_angle.unwrap_or(light.softness);
+    let light = *light;
+    RenderSettings {
+        look,
+        interactive: cli.interactive,
+        tile_dim: if cli.lighting_preview { lighting_preview::SIDE } else { SUBTILE_DIM },
+        sun_azimuth_deg: light.azimuth,
+        sun_elevation_deg: light.elevation,
+        exposure: light.exposure,
+        saturation: light.saturation,
+        style_mode: look.style.mode(),
+        use_rt: !cli.no_rt && look.style.mode() == 0,
+        sun_samples: cli.sun_samples,
+        gi_samples: cli.gi_samples,
+        grass_density: cli.grass_density,
+        sun_half_angle_deg: light.softness,
+        sun_color: light.radiance(),
+        overcast_factor: light.clouds,
+        device_filter: Some(cli.device.clone()),
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let t0 = Instant::now();
@@ -301,6 +333,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.lighting_preview {
+        if let Err(e) = lighting_preview::run(cli) {
+            println!("@@LIGHT_ERROR@@ {e:#}");
+            return Err(e);
+        }
+        return Ok(());
+    }
     std::fs::create_dir_all(&cli.out)?;
 
     let encode_opts = EncodeOptions {
@@ -315,7 +354,7 @@ fn main() -> Result<()> {
     if cli.build_pyramid {
         let mf_path = cli.out.join("pyramid_manifest.json");
         let mut mf: PyramidManifestJson = serde_json::from_str(&std::fs::read_to_string(&mf_path)?)?;
-        build_pyramid_levels_from_disk(&cli.out, &mf, encode_opts, false, false)?;
+        build_pyramid_levels_from_disk(&cli.out, &mf, encode_opts, false, false, cli.events_jsonl)?;
         mf.total_bytes = dir_total_bytes(&cli.out.join("tiles"));
         std::fs::write(&mf_path, serde_json::to_string_pretty(&mf)?)?;
         println!(
@@ -326,6 +365,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    emit_stage(cli.events_jsonl, 1, "Loading scene and textures", 0, 0);
     let scene = Scene::load(&cli.scene, !cli.no_grass)?;
     let (wx0, wy0, wx1, wy1) = compute_square_bounds(&scene, cli.bounds);
     println!(
@@ -338,44 +378,17 @@ fn main() -> Result<()> {
         (wx1 - wx0) / 100_000.0
     );
 
-    let (p_el, p_az, p_exp, p_sat, p_sun_col, p_overcast, p_half_ang) = cli.preset.defaults();
-    let sun_elevation = cli.sun_elevation.unwrap_or(p_el);
-    let sun_azimuth = cli.sun_azimuth.unwrap_or(p_az);
-    let exposure = cli.exposure.unwrap_or(p_exp);
-    let saturation = cli.saturation.unwrap_or(p_sat);
-    let sun_half_angle = cli.sun_half_angle.unwrap_or(p_half_ang);
+    let settings = render_settings(&cli);
+    emit_stage(cli.events_jsonl, 1, "Preparing graphics", 0, 0);
 
-    // If user customized sun elevation significantly below preset, gently warm the sunlight naturally
-    let sun_color = if cli.preset == LightingPreset::Reference && sun_elevation < 30.0 {
-        let warm_t = ((30.0 - sun_elevation) / 20.0).clamp(0.0, 1.0);
-        [
-            p_sun_col[0] + warm_t * 2.6,
-            p_sun_col[1] - warm_t * 1.6,
-            p_sun_col[2] - warm_t * 3.5,
-        ]
-    } else {
-        p_sun_col
-    };
-
-    let settings = RenderSettings {
-        sun_azimuth_deg: sun_azimuth,
-        sun_elevation_deg: sun_elevation,
-        exposure,
-        saturation,
-        style_mode: match cli.style {
-            RenderStyle::Realistic => 0,
-            RenderStyle::Unlit => 1,
-            RenderStyle::Topographic => 2,
-        },
-        use_rt: !cli.no_rt,
-        sun_samples: cli.sun_samples,
-        gi_samples: cli.gi_samples,
-        grass_density: cli.grass_density,
-        sun_half_angle_deg: sun_half_angle,
-        sun_color,
-        overcast_factor: p_overcast,
-        device_filter: Some(cli.device.clone()),
-    };
+    if let Some(dim) = cli.depth_map {
+        let path = cli.out.join(format!("depth_{dim}.png"));
+        renderer::depth::export(
+            &scene, &settings, [wx0, wy0, wx1, wy1], dim, &path, cli.events_jsonl,
+        )?;
+        println!("[Depth] Wrote {} in {:.1}s", path.display(), t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     let mut renderer = MapRenderer::new(&scene, &settings)?;
 
@@ -383,8 +396,9 @@ fn main() -> Result<()> {
     if let Some(prev_dim) = cli.preview {
         let dim = ((prev_dim + SUBTILE_DIM - 1) / SUBTILE_DIM) * SUBTILE_DIM;
         println!("[Preview] Rendering {dim}x{dim} whole-map preview...");
-        let rgb = renderer.render_tile_rgb8(&scene, &settings, wx0, wy0, wx1, wy1, dim)?;
+        let rgb = renderer.render_tile_rgb8(&scene, &settings, wx0, wy0, wx1, wy1, dim, cli.events_jsonl)?;
         let out_path = cli.out.join(format!("preview_{dim}.png"));
+        emit_stage(cli.events_jsonl, 3, "Saving image", 0, 0);
         save_png_rgb8(&out_path, &rgb, dim, dim)?;
         let sz = std::fs::metadata(&out_path)?.len();
         println!(
@@ -538,7 +552,7 @@ fn main() -> Result<()> {
             }
 
             let tile_t0 = Instant::now();
-            let rgb = renderer.render_tile_rgb8(&scene, &settings, x0, y0, x1, y1, cli.tile_size)?;
+            let rgb = renderer.render_tile_rgb8(&scene, &settings, x0, y0, x1, y1, cli.tile_size, false)?;
             let render_secs = tile_t0.elapsed().as_secs_f64();
 
             if build_overview {
@@ -711,6 +725,12 @@ fn run_pyramid_render(
         .collect();
 
     let mut manifest = PyramidManifestJson {
+        render_revision: appearance::RENDER_REVISION,
+        tile_settings: Some(appearance::TileSettings {
+            look: settings.look,
+            rays: renderer.rt.as_ref().map(|_| [settings.sun_samples, settings.gi_samples]),
+            grass: (!cli.no_grass).then_some(settings.grass_density),
+        }),
         map_path: scene.manifest.map_path.clone(),
         grid,
         tile_size,
@@ -747,6 +767,16 @@ fn run_pyramid_render(
             && (prev.world_max[1] - wy1).abs() < 10.0
     });
 
+    if tiles_dir.exists() && (partial_run || cli.resume) {
+        let compatible = layout_matches && existing_manifest.as_ref().is_some_and(|prev| {
+            prev.render_revision == manifest.render_revision
+                && prev.map_path == manifest.map_path
+                && prev.tile_settings == manifest.tile_settings
+        });
+        if !compatible {
+            bail!("The existing tiles have different settings. Choose an empty output folder or render the full map with tile reuse off.");
+        }
+    }
     let must_wipe_stale = if tiles_dir.exists() {
         if let Some(prev) = &existing_manifest {
             if !layout_matches {
@@ -790,6 +820,9 @@ fn run_pyramid_render(
         }
     }
 
+    // A clean pyramid can keep the levels generated directly from rendered pixels.
+    // Existing/partial maps still need to refresh potentially stale ancestors.
+    let fresh = !tiles_dir.exists();
     // Write manifest upfront so the native Rust viewer can open live/partial pyramids immediately!
     std::fs::write(&mf_path, serde_json::to_string_pretty(&manifest)?)?;
 
@@ -817,11 +850,33 @@ fn run_pyramid_render(
         (total_w as f64 * total_h as f64) / 1e9,
         cm_per_px
     );
+    let n_threads = if settings.interactive {
+        cli.encode_threads.clamp(1, 2)
+    } else {
+        cli.encode_threads.max(1)
+    };
     println!(
         "[Pyramid] Rendering {selected_count} leaf tiles in 8x8 cache-optimal blocks with {} encoder threads -> {}",
-        cli.encode_threads.max(1),
+        n_threads,
         cli.out.display()
     );
+
+    let mut forecast = forecast::Forecast::new();
+    let mut work = HashMap::new();
+    for ty in ty_min..=ty_max {
+        for tx in tx_min..=tx_max {
+            if effective_resume && pyramid_tile_path(&cli.out, max_zoom, tx, ty, &ext).exists() {
+                continue;
+            }
+            let x = wx0 + tx as f32 * tile_world;
+            let y = wy0 + ty as f32 * tile_world;
+            let group = forecast::Forecast::group(scene.instance_density(x, y, x + tile_world, y + tile_world));
+            work.insert((tx, ty), group);
+            forecast.add(group);
+        }
+    }
+    let forecast = Arc::new(Mutex::new(forecast));
+    let work = Arc::new(work);
 
     // Parallel multi-threaded atomic encoder pool (bounded queue -> smooth zero-stall backpressure!)
     struct TileEventInfo {
@@ -836,8 +891,8 @@ fn run_pyramid_render(
         rgb: Vec<u8>,
         event: Option<TileEventInfo>,
     }
-    let n_threads = cli.encode_threads.max(1);
-    let (tx_enc, rx_enc) = crossbeam_channel::bounded::<PyrEncJob>(n_threads * 3);
+    let capacity = if settings.interactive { n_threads } else { n_threads * 3 };
+    let (tx_enc, rx_enc) = crossbeam_channel::bounded::<PyrEncJob>(capacity);
     let written_bytes = Arc::new(AtomicU64::new(0));
     let written_tiles = Arc::new(AtomicU64::new(0));
 
@@ -846,12 +901,16 @@ fn run_pyramid_render(
         let rx = rx_enc.clone();
         let wb = Arc::clone(&written_bytes);
         let wt = Arc::clone(&written_tiles);
+        let forecast = Arc::clone(&forecast);
+        let work = Arc::clone(&work);
         workers.push(std::thread::spawn(move || -> Result<()> {
             while let Ok(job) = rx.recv() {
                 let sz = save_rgb8_atomic(&job.path, &job.rgb, tile_size, encode_opts)?;
                 wb.fetch_add(sz, Ordering::Relaxed);
                 wt.fetch_add(1, Ordering::Relaxed);
                 if let Some(ev) = job.event {
+                    let mut forecast = forecast.lock().unwrap();
+                    let eta = forecast.written(work[&(ev.tx, ev.ty)], ev.secs, Instant::now());
                     emit_event(
                         events_on,
                         serde_json::json!({
@@ -862,6 +921,7 @@ fn run_pyramid_render(
                             "path": ev.rel_path,
                             "secs": (ev.secs * 1000.0).round() / 1000.0,
                             "bytes": sz,
+                            "eta_s": eta,
                         }),
                     );
                 }
@@ -942,7 +1002,7 @@ fn run_pyramid_render(
                                         }
                                         let fpath =
                                             pyramid_tile_path(&cli.out, max_zoom, tx, ty, &ext);
-                                        if effective_resume && fpath.exists() {
+                                        if !work.contains_key(&(tx, ty)) {
                                             skipped_leaf += 1;
                                             done_leaf += 1;
                                             m1_ok = false;
@@ -998,15 +1058,18 @@ fn run_pyramid_render(
         let mut bufs_m2: HashMap<(u32, u32), (Vec<u8>, u8)> = HashMap::new();
         let mut bufs_m3: HashMap<(u32, u32), (Vec<u8>, u8)> = HashMap::new();
 
-        println!(
-            "[Pyramid] Async double-buffered GPU pipeline enabled (background CPU prep + 2-slot readback)."
-        );
+        if settings.interactive {
+            println!("[Pyramid] Desktop mode with paced ray tracing and limited CPU queues.");
+        } else {
+            println!("[Pyramid] Async double-buffered GPU pipeline enabled.");
+        }
 
-        let ls_step = 1usize;
+        let ls_step = renderer::landscape_step(cm_per_px);
         std::thread::scope(|scope| -> Result<()> {
-            // Dedicated background CPU tile-prep thread stays 3 tiles ahead of the RX 9070 XT!
+            // Bound prepared geometry while sharing the machine with Studio.
+            let capacity = if settings.interactive { 0 } else { 3 };
             let (tx_prep, rx_prep) =
-                crossbeam_channel::bounded::<(LeafTask, PreparedTileCpu)>(3);
+                crossbeam_channel::bounded::<(LeafTask, PreparedTileCpu)>(capacity);
             scope.spawn(move || {
                 for task in tasks {
                     let prep = prepare_tile_cpu(
@@ -1150,15 +1213,13 @@ fn run_pyramid_render(
                         last_log = Instant::now();
                         let elapsed = render_t0.elapsed().as_secs_f64().max(0.01);
                         let rate = rendered_leaf as f64 / elapsed;
-                        let rem = selected_count.saturating_sub(done_leaf) as f64;
-                        let eta_min = if rate > 0.01 { rem / rate / 60.0 } else { 0.0 };
                         let gb = written_bytes.load(Ordering::Relaxed) as f64
                             / (1024.0 * 1024.0 * 1024.0);
                         let wt = written_tiles.load(Ordering::Relaxed).max(1);
                         let proj_gb = (gb / wt as f64) * (selected_count as f64 * 1.33);
                         let (m_mb, t_mb) = renderer.cache.stats_mb();
                         println!(
-                            "  [{done_leaf:5}/{selected_count}] {:5.1}% | {rate:5.2} tiles/s | ETA {eta_min:5.1}m | written {gb:5.2} GB (proj ~{proj_gb:4.1} GB) | cache {m_mb}M/{t_mb}M",
+                            "  [{done_leaf:5}/{selected_count}] {:5.1}% | {rate:5.2} tiles/s | written {gb:5.2} GB (proj ~{proj_gb:4.1} GB) | cache {m_mb}M/{t_mb}M",
                             (done_leaf as f64 / selected_count as f64) * 100.0
                         );
                     }
@@ -1191,8 +1252,11 @@ fn run_pyramid_render(
                     );
                 }
 
-                // Only drain the single in-flight tile when crossing a 4x4 block boundary (1 in 16 tiles!)
-                if in_flight.is_some() && renderer.needs_block_flush(scene, &prep) {
+                // Overlap the previous readback with the next submission on the
+                // same block. Drain before replacing acceleration structures.
+                if in_flight.is_some()
+                    && renderer.needs_block_flush(scene, settings, &prep)
+                {
                     let (ptask, pif, pt0) = in_flight.take().unwrap();
                     let rgb = renderer.harvest_in_flight_rgb8(pif)?;
                     emit_leaf(ptask, rgb, pt0.elapsed().as_secs_f64(), renderer)?;
@@ -1208,7 +1272,7 @@ fn run_pyramid_render(
                     }),
                 );
 
-                // Submit tile N immediately -> GPU keeps running at 100% with ZERO idle gap!
+                // Keep at most two readback slots active on one paced GPU queue.
                 let cur_t0 = Instant::now();
                 let cur_if = renderer.submit_prepared_tile_rt(scene, settings, prep, slot)?;
                 slot ^= 1;
@@ -1216,7 +1280,7 @@ fn run_pyramid_render(
                 // While tile N executes on GPU, harvest PREVIOUS tile N-1 (waits ONLY for N-1's submission!)
                 if let Some((ptask, pif, pt0)) = in_flight.take() {
                     let rgb = renderer.harvest_in_flight_rgb8(pif)?;
-                    emit_leaf(ptask, rgb, pt0.elapsed().as_secs_f64(), renderer)?;
+                    emit_leaf(ptask, rgb, cur_t0.duration_since(pt0).as_secs_f64(), renderer)?;
                 }
 
                 in_flight = Some((task, cur_if, cur_t0));
@@ -1297,7 +1361,7 @@ fn run_pyramid_render(
 
                                         let fpath =
                                             pyramid_tile_path(&cli.out, max_zoom, tx, ty, &ext);
-                                        if effective_resume && fpath.exists() {
+                                        if !work.contains_key(&(tx, ty)) {
                                             skipped_leaf += 1;
                                             done_leaf += 1;
                                             z_m1_complete = false;
@@ -1330,7 +1394,7 @@ fn run_pyramid_render(
                                         );
                                         let tile_t0 = Instant::now();
                                         let rgb = renderer.render_tile_rgb8(
-                                            scene, settings, x0, y0, x1, y1, tile_size,
+                                            scene, settings, x0, y0, x1, y1, tile_size, false,
                                         )?;
                                         let tile_secs = tile_t0.elapsed().as_secs_f64();
                                         rendered_leaf += 1;
@@ -1372,13 +1436,6 @@ fn run_pyramid_render(
                                             let elapsed =
                                                 render_t0.elapsed().as_secs_f64().max(0.01);
                                             let rate = rendered_leaf as f64 / elapsed;
-                                            let rem =
-                                                selected_count.saturating_sub(done_leaf) as f64;
-                                            let eta_min = if rate > 0.01 {
-                                                rem / rate / 60.0
-                                            } else {
-                                                0.0
-                                            };
                                             let gb = written_bytes.load(Ordering::Relaxed) as f64
                                                 / (1024.0 * 1024.0 * 1024.0);
                                             let wt = written_tiles.load(Ordering::Relaxed).max(1);
@@ -1386,7 +1443,7 @@ fn run_pyramid_render(
                                                 * (selected_count as f64 * 1.33);
                                             let (m_mb, t_mb) = renderer.cache.stats_mb();
                                             println!(
-                                                "  [{done_leaf:5}/{selected_count}] {:5.1}% | {rate:5.2} tiles/s | ETA {eta_min:5.1}m | written {gb:5.2} GB (proj ~{proj_gb:4.1} GB) | cache {m_mb}M/{t_mb}M",
+                                                "  [{done_leaf:5}/{selected_count}] {:5.1}% | {rate:5.2} tiles/s | written {gb:5.2} GB (proj ~{proj_gb:4.1} GB) | cache {m_mb}M/{t_mb}M",
                                                 (done_leaf as f64 / selected_count as f64) * 100.0
                                             );
                                         }
@@ -1482,6 +1539,7 @@ fn run_pyramid_render(
         }
     }
 
+    emit_stage(events_on, 3, "Finishing tile saves", 0, 0);
     drop(tx_enc);
     for w in workers {
         w.join()
@@ -1501,13 +1559,14 @@ fn run_pyramid_render(
         );
     }
 
-    // Rebuild upper parent levels z_{max-1}..z0 and overview.png whenever any leaf was rendered
-    // so stale parent tiles can never linger after partial re-renders or resumed updates!
+    // Fresh jobs already encoded the first three levels in memory. Only fill gaps.
+    // A resumed job can have stale parents left by interrupted saves.
     if !cli.skip_pyramid_build {
-        let overwrite_upper = rendered_leaf > 0;
-        build_pyramid_levels_from_disk(&cli.out, &manifest, encode_opts, partial_run, overwrite_upper)?;
+        let overwrite_upper = !fresh && rendered_leaf > 0;
+        build_pyramid_levels_from_disk(&cli.out, &manifest, encode_opts, partial_run, overwrite_upper, events_on)?;
     }
 
+    emit_stage(events_on, 3, "Saving map index", 0, 0);
     manifest.total_bytes = dir_total_bytes(&cli.out.join("tiles"));
     std::fs::write(&mf_path, serde_json::to_string_pretty(&manifest)?)?;
 
@@ -1516,6 +1575,7 @@ fn run_pyramid_render(
         serde_json::json!({
             "event": "finished",
             "rendered": rendered_leaf,
+            "completed": done_leaf, "total": selected_count,
             "skipped": skipped_leaf,
             "elapsed_s": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
             "total_bytes": manifest.total_bytes,
@@ -1538,11 +1598,15 @@ fn build_pyramid_levels_from_disk(
     encode_opts: EncodeOptions,
     skip_empty_parents: bool,
     overwrite_upper: bool,
+    events: bool,
 ) -> Result<()> {
     let dim = manifest.tile_size as usize;
     let ext = &manifest.format;
     let max_z = manifest.max_zoom;
 
+    let total: u32 = (0..max_z).map(|z| level_grid(manifest.grid, max_z, z).pow(2)).sum();
+    let mut checked = 0;
+    emit_stage(events, 3, "Building zoom levels", 0, total);
     for z in (0..max_z).rev() {
         let g = level_grid(manifest.grid, max_z, z);
         let child_z = z + 1;
@@ -1556,9 +1620,11 @@ fn build_pyramid_levels_from_disk(
                 }
             }
         }
+        checked += g * g - todo.len() as u32;
         if todo.is_empty() {
             continue;
         }
+        let completed = std::sync::atomic::AtomicU32::new(checked);
         let built = AtomicU64::new(0);
         let level_t0 = Instant::now();
         todo.par_iter().try_for_each(|&(tx, ty)| -> Result<()> {
@@ -1582,14 +1648,18 @@ fn build_pyramid_levels_from_disk(
                     }
                 }
             }
-            if skip_empty_parents && !any_child {
-                return Ok(());
+            if !skip_empty_parents || any_child {
+                let dst = pyramid_tile_path(out_dir, z, tx, ty, ext);
+                save_rgb8_atomic(&dst, &parent, manifest.tile_size, encode_opts)?;
+                built.fetch_add(1, Ordering::Relaxed);
             }
-            let dst = pyramid_tile_path(out_dir, z, tx, ty, ext);
-            save_rgb8_atomic(&dst, &parent, manifest.tile_size, encode_opts)?;
-            built.fetch_add(1, Ordering::Relaxed);
+            let n = completed.fetch_add(1, Ordering::Relaxed) + 1;
+            if n % (total / 200).max(1) == 0 || n == total {
+                emit_stage(events, 3, "Building zoom levels", n, total);
+            }
             Ok(())
         })?;
+        checked = completed.load(Ordering::Relaxed);
         let n_built = built.load(Ordering::Relaxed);
         if n_built > 0 {
             println!(
@@ -1599,6 +1669,7 @@ fn build_pyramid_levels_from_disk(
         }
     }
 
+    emit_stage(events, 3, "Creating map overview", 0, 0);
     // Export crisp whole-island overview.png cropped cleanly to [0..grid] valid fraction from z1 (2400px!) or z0 fallback
     let full_span = (1u32 << max_z) as f64;
     let z1_00 = pyramid_tile_path(out_dir, 1, 0, 0, ext);
@@ -1712,13 +1783,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_style_and_preset_reach_export_settings() {
+        let mut look = Appearance::new(RenderStyle::Poster, LightingPreset::Moonlight);
+        look.light.mist = 0.36;
+        look.light.power = 0.44;
+        let json = serde_json::to_string(&look).unwrap();
+        let cli = Cli::try_parse_from(["render", "--look", &json]).unwrap();
+        let export = render_settings(&cli);
+        assert_eq!(export.look, look);
+        assert_eq!(export.sun_color, look.light.radiance());
+        assert!(export.use_rt);
+        let cli = Cli::try_parse_from(["render", "--style", "cyanotype", "--preset", "blue_hour"]).unwrap();
+        assert_eq!(render_settings(&cli).look, Appearance::new(RenderStyle::Cyanotype, LightingPreset::BlueHour));
+        assert!(Cli::try_parse_from(["render", "--look", "{}"]).is_err());
+    }
+
+    #[test]
     fn wgsl_shader_parses_and_validates() {
         let shaders = [
-            ("shaders.wgsl", include_str!("shaders.wgsl")),
-            ("rt_pathtrace.wgsl", include_str!("rt_pathtrace.wgsl")),
-            ("rt_denoise.wgsl", include_str!("rt_denoise.wgsl")),
-            ("rt_composite.wgsl", include_str!("rt_composite.wgsl")),
-            ("rt_water.wgsl", include_str!("rt_water.wgsl")),
+            ("map.wgsl", shaders::MAP),
+            ("rt_pathtrace.wgsl", shaders::RT_PATHTRACE),
+            ("rt_denoise.wgsl", shaders::RT_DENOISE),
+            ("rt_composite.wgsl", shaders::RT_COMPOSITE),
+            ("rt_water.wgsl", shaders::RT_WATER),
         ];
         for (name, src) in shaders {
             let module = naga::front::wgsl::parse_str(src)

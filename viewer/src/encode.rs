@@ -75,8 +75,8 @@ impl OutputFormat {
 
     pub fn label(self) -> &'static str {
         match self {
-            OutputFormat::Png => "PNG (Lossless)",
-            OutputFormat::Jxl => "JXL (Compact Rust)",
+            OutputFormat::Png => "PNG (lossless)",
+            OutputFormat::Jxl => "JPEG XL (compact)",
         }
     }
 }
@@ -311,7 +311,10 @@ pub fn load_tile_rgb8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
         return Ok((w, h, rgb));
     }
 
+    // Decode inside the worker that owns this tile. Nested global Rayon
+    // jobs would bypass Studio's limit on concurrent work.
     let img = jxl_oxide::JxlImage::builder()
+        .pool(jxl_oxide::JxlThreadPool::none())
         .open(path)
         .map_err(|e| anyhow::anyhow!("Failed to open JXL {}: {e}", path.display()))?;
     let w = img.width();

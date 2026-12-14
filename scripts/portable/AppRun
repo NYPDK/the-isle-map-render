@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+root=$(dirname -- "${APPIMAGE:-$0}")
+export ISLE_STUDIO_DATA="$(cd "$root" && pwd)/IsleMapStudio-data"
+bin="${APPDIR:-$(dirname -- "$0")}/usr/bin"
+read -r DOTNET_SYSTEM_GLOBALIZATION_APPLOCALICU < "$bin/extractor/icu.version"
+export DOTNET_SYSTEM_GLOBALIZATION_APPLOCALICU
+exec "$bin/isle-map-studio" "$@"

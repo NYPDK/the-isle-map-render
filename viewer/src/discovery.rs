@@ -60,6 +60,9 @@ pub fn user_home_dir() -> Option<PathBuf> {
 
 /// Locates the project root containing `renderer/`, `extractor/`, `output/`, or `extracted/`.
 pub fn detect_repo_root() -> PathBuf {
+    if let Some(portable) = crate::portable::data_root() {
+        return portable;
+    }
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd.clone());
@@ -206,7 +209,10 @@ pub fn detect_extractor_bin(repo_root: &Path) -> Option<PathBuf> {
 /// Scans `output/` for loadable map directories.
 pub fn scan_map_sources(repo_root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let search_dirs = [repo_root.join("output"), PathBuf::from("output")];
+    let mut search_dirs = vec![repo_root.join("output")];
+    if crate::portable::data_root().is_none() {
+        search_dirs.push(std::env::current_dir().unwrap_or_default().join("output"));
+    }
     for base in search_dirs {
         let Ok(entries) = std::fs::read_dir(&base) else {
             continue;
@@ -219,7 +225,13 @@ pub fn scan_map_sources(repo_root: &Path) -> Vec<PathBuf> {
                     || p.join("overview.png").is_file()
                 {
                     if !found.contains(&p) {
-                        found.push(p);
+                        found.push(p.clone());
+                    }
+                }
+                for name in ["preview_4096.png"].into_iter().chain(crate::map_source::DEPTH_FILES) {
+                    let image = p.join(name);
+                    if image.is_file() && !found.contains(&image) {
+                        found.push(image);
                     }
                 }
             }
@@ -229,15 +241,39 @@ pub fn scan_map_sources(repo_root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Scans `extracted/` for scene directories containing `manifest.json`.
+// A bundle in this checkout can use project inputs without redirecting its output
+// or copying private setup files into the portable folder.
+fn bundle_project(root: &Path) -> Option<&Path> {
+    let dist = root.parent().filter(|dir| dir.ends_with("dist"))?;
+    let project = dist.parent()?;
+    (project.join("viewer/Cargo.toml").is_file()
+        && project.join("extractor/IsleMapExtractor.csproj").is_file())
+        .then_some(project)
+}
+
+pub fn default_input(root: &Path, relative: &str) -> PathBuf {
+    let local = root.join(relative);
+    if local.exists() {
+        return local;
+    }
+    bundle_project(root).map(|p| p.join(relative)).filter(|p| p.exists()).unwrap_or(local)
+}
+
+// Collision exports also have a manifest, but they cannot be rendered.
+pub fn is_render_scene(dir: &Path) -> bool {
+    dir.join("manifest.json").is_file() && dir.join("landscape/heightmap.u16").is_file()
+}
+
+/// Scans `extracted/` for renderable scene directories.
 pub fn scan_scene_dirs(repo_root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let base = repo_root.join("extracted");
-    if let Ok(entries) = std::fs::read_dir(&base) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() && p.join("manifest.json").is_file() {
-                found.push(p);
+    for root in std::iter::once(repo_root).chain(bundle_project(repo_root)) {
+        if let Ok(entries) = std::fs::read_dir(root.join("extracted")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_render_scene(&p) && !found.iter().any(|f: &PathBuf| f.file_name() == p.file_name()) {
+                    found.push(p);
+                }
             }
         }
     }
@@ -289,4 +325,8 @@ pub fn is_likely_igpu(name: &str, backend: &str) -> bool {
         || lower.contains("uhd graphics")
         || lower.contains("iris")
         || lower.contains("integrated")
+}
+
+pub fn is_collision_scene(dir: &Path) -> bool {
+    dir.join("meshes.bin").is_file() && dir.join("instances.bin").is_file()
 }

@@ -1,6 +1,9 @@
+mod coast;
+pub mod depth;
+
 use crate::gpu_cache::{GpuCache, create_1x1_tex, upload_rgba_with_mips};
 use crate::rt_pipeline::{
-    CompositeUniformsGpu, DenoiseUniformsGpu, GBUF_DIM, GUARD_PX, PtUniformsGpu, RtPipelineBundle,
+    CompositeUniformsGpu, DenoiseUniformsGpu, GUARD_PX, PtUniformsGpu, RtPipelineBundle,
 };
 use crate::scene::{
     INVALID_ID, InstanceRecordBin, LandscapePatch, LandscapeVertex, MeshVertexBin,
@@ -12,6 +15,24 @@ use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 pub const SUBTILE_DIM: u32 = 2048;
+
+pub fn landscape_step(pixel_cm: f32) -> usize {
+    if pixel_cm > 250.0 {
+        4
+    } else if pixel_cm > 120.0 {
+        2
+    } else {
+        1
+    }
+}
+
+// Split only between complete 8-pixel workgroups. Each strip writes into
+// the same padded targets before denoising the entire image.
+fn trace_strips(groups: u32, interactive: bool) -> impl Iterator<Item = (u32, u32)> {
+    let rows = if interactive { 6 } else { groups.max(1) };
+    (0..groups).step_by(rows as usize).map(move |start| (start, rows.min(groups - start)))
+}
+
 pub const SHADOW_DIM: u32 = 4096;
 pub const AO_DIM: u32 = 2048;
 pub const MSAA_SAMPLES: u32 = 4;
@@ -57,6 +78,9 @@ pub struct LandscapeUniforms {
 
 #[derive(Clone, Debug)]
 pub struct RenderSettings {
+    pub look: crate::Appearance,
+    pub tile_dim: u32,
+    pub interactive: bool,
     pub sun_azimuth_deg: f32,
     pub sun_elevation_deg: f32,
     pub exposure: f32,
@@ -70,6 +94,28 @@ pub struct RenderSettings {
     pub sun_color: [f32; 3],
     pub overcast_factor: f32,
     pub device_filter: Option<String>,
+}
+
+impl RenderSettings {
+    fn sun_direction(&self) -> [f32; 3] {
+        let az = self.sun_azimuth_deg.to_radians();
+        let el = self.sun_elevation_deg.to_radians();
+        [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()]
+    }
+
+    // Mirrors ToneParams in map.wgsl. Palette swatches are stored in sRGB.
+    fn tone_uniforms(&self) -> [[f32; 4]; 5] {
+        let grade = self.look.grade;
+        let tint = self.look.light.sky_tint();
+        let rgb = grade.palette.map(|c| c.map(|v| f32::from(v) / 255.));
+        [
+            [self.exposure, self.saturation, grade.contrast, grade.warmth],
+            [tint[0], tint[1], tint[2], self.look.light.mist],
+            [rgb[0][0], rgb[0][1], rgb[0][2], grade.blend],
+            [rgb[1][0], rgb[1][1], rgb[1][2], f32::from(grade.steps)],
+            [rgb[2][0], rgb[2][1], rgb[2][2], 0.],
+        ]
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -165,6 +211,7 @@ pub fn probe_gpu_devices() -> Vec<GpuDeviceInfo> {
 }
 
 pub struct MapRenderer {
+    tile_dim: u32,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_name: String,
@@ -328,7 +375,7 @@ pub fn prepare_tile_cpu(
     y1: f32,
     ls_step: usize,
 ) -> PreparedTileCpu {
-    let px_cm = (x1 - x0) / SUBTILE_DIM as f32;
+    let px_cm = (x1 - x0) / settings.tile_dim as f32;
     let guard_cm = GUARD_PX as f32 * px_cm;
     let px0 = x0 - guard_cm;
     let py0 = y0 - guard_cm;
@@ -342,9 +389,15 @@ pub fn prepare_tile_cpu(
         scene.query_instances(x0 - 500.0, y0 - 500.0, x1 + 500.0, y1 + 500.0, true);
     let (ls_zmin, ls_zmax) = scene.landscape_z_range(px0, py0, px1, py1);
 
-    // Pure deep-ocean fast path (>8 m underwater & zero opaque meshes => >99.95% ocean absorption -> skip RT & grass!)
-    let is_pure_ocean =
-        view_inst_ids.is_empty() && ls_zmax < ls.ocean_height - 800.0 && (x1 - x0) < 100_000.0;
+    // Open water can receive shadows from a pier or cliff outside the tile.
+    let is_pure_ocean = view_inst_ids.is_empty()
+        && ls_zmax < ls.ocean_height - 800.
+        && (x1 - x0) < 100_000.
+        && {
+            let [a, b, c, d] = crate::rt_scene::shadow_bounds(x0, y0, x1, y1, settings.sun_direction(), false);
+            scene.instance_density(a, b, c, d) == 0.
+                && scene.landscape_z_range(a, b, c, d).1 < ls.ocean_height
+        };
 
     if is_pure_ocean {
         let water_arena = build_raw_batch_arena(scene, &water_inst_ids, &[]);
@@ -414,7 +467,32 @@ pub fn prepare_tile_cpu(
 }
 
 impl MapRenderer {
-    pub fn new(scene: &Scene, settings: &RenderSettings) -> Result<Self> {
+    fn mesh_layouts() -> (wgpu::VertexBufferLayout<'static>, wgpu::VertexBufferLayout<'static>) {
+        let mesh_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<MeshVertexBin>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 24, shader_location: 2 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 40, shader_location: 3 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm8x4, offset: 48, shader_location: 4 },
+            ],
+        };
+        let inst_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuInstance>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 5 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 6 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 7 },
+                wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 48, shader_location: 8 },
+            ],
+        };
+        (mesh_vbuf_layout, inst_vbuf_layout)
+    }
+
+    fn select_adapter(settings: &RenderSettings) -> Result<wgpu::Adapter> {
         let mut inst_desc = wgpu::InstanceDescriptor::new_without_display_handle();
         inst_desc.backends = gpu_backends();
         let instance = wgpu::Instance::new(inst_desc);
@@ -450,6 +528,20 @@ impl MapRenderer {
                 .context("No discrete Vulkan/DX12/Metal GPU found! Refusing to run on integrated GPU.")?
         };
 
+        Ok(adapter)
+    }
+
+    pub fn new(scene: &Scene, settings: &RenderSettings) -> Result<Self> {
+        Self::with_adapter(scene, settings, Self::select_adapter(settings)?)
+    }
+
+    fn with_adapter(scene: &Scene, settings: &RenderSettings, adapter: wgpu::Adapter) -> Result<Self> {
+        // Preview buffers are native resolution. Exports retain their full-size passes.
+        let tile_dim = settings.tile_dim;
+        let shadow_dim = SHADOW_DIM.min(tile_dim * 2);
+        let ao_dim = AO_DIM.min(tile_dim);
+        let h_dim = (tile_dim * 2).min(4096);
+        let arr_dim = tile_dim.min(2048);
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?}, {})", info.name, info.backend, info.driver_info);
         println!("[GPU] Selected discrete adapter: {adapter_name}");
@@ -466,7 +558,7 @@ impl MapRenderer {
 
         let mut limits = wgpu::Limits::default();
         let adapter_limits = adapter.limits();
-        if has_hw_rt {
+        if has_hw_rt && settings.use_rt {
             limits = limits.using_minimum_supported_acceleration_structure_values();
             limits.max_tlas_instance_count = adapter_limits.max_tlas_instance_count.min(1 << 20);
             limits.max_blas_primitive_count = adapter_limits.max_blas_primitive_count.min(1 << 26);
@@ -486,7 +578,7 @@ impl MapRenderer {
             .min(12);
 
         let mut required_features = wgpu::Features::FLOAT32_FILTERABLE;
-        if has_hw_rt {
+        if has_hw_rt && settings.use_rt {
             required_features |= wgpu::Features::EXPERIMENTAL_RAY_QUERY
                 | wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN;
         }
@@ -511,15 +603,15 @@ impl MapRenderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("map_shaders"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::MAP.into()),
         });
 
         // --- Render targets ---
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadow_map"),
             size: wgpu::Extent3d {
-                width: SHADOW_DIM,
-                height: SHADOW_DIM,
+                width: shadow_dim,
+                height: shadow_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -534,8 +626,8 @@ impl MapRenderer {
         let ao_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ao_depth_map"),
             size: wgpu::Extent3d {
-                width: AO_DIM,
-                height: AO_DIM,
+                width: ao_dim,
+                height: ao_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -550,8 +642,8 @@ impl MapRenderer {
         let msaa_color_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("msaa_color"),
             size: wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: tile_dim,
+                height: tile_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -566,8 +658,8 @@ impl MapRenderer {
         let msaa_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("msaa_depth"),
             size: wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: tile_dim,
+                height: tile_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -582,8 +674,8 @@ impl MapRenderer {
         let opaque_resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("opaque_resolve"),
             size: wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: tile_dim,
+                height: tile_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -601,8 +693,8 @@ impl MapRenderer {
         let water_input_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("water_input"),
             size: wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: tile_dim,
+                height: tile_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -617,8 +709,8 @@ impl MapRenderer {
         let water_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("water_depth"),
             size: wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: tile_dim,
+                height: tile_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -633,8 +725,8 @@ impl MapRenderer {
         let tonemap_out_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tonemap_out"),
             size: wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: tile_dim,
+                height: tile_dim,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -646,13 +738,13 @@ impl MapRenderer {
         });
         let tonemap_out_view = tonemap_out_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let unpadded_bpr = SUBTILE_DIM * 4;
+        let unpadded_bpr = tile_dim * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let readback_bytes_per_row = (unpadded_bpr + align - 1) / align * align;
         let make_rb = |lbl| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(lbl),
-                size: (readback_bytes_per_row as u64) * (SUBTILE_DIM as u64),
+                size: (readback_bytes_per_row as u64) * (tile_dim as u64),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             })
@@ -660,8 +752,9 @@ impl MapRenderer {
         let readback_bufs = [make_rb("readback_buf_0"), make_rb("readback_buf_1")];
 
         // --- Global heightmap texture (4096x4096 R32Float -> 3m water depth & terrain cavity AO!) ---
-        println!("[GPU] Uploading 4096x4096 global terrain depth & cavity AO lookup texture...");
-        let h_dim = 4096u32;
+        println!("[GPU] Uploading {h_dim}x{h_dim} global terrain depth & cavity AO lookup texture...");
+
+        if tile_dim < SUBTILE_DIM { println!("@@LIGHT_STAGE@@ Building terrain"); }
         let h_floats = scene.build_global_height_tex(h_dim as usize);
         let global_h_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("global_height_r32f"),
@@ -696,6 +789,19 @@ impl MapRenderer {
                 depth_or_array_layers: 1,
             },
         );
+        let terrain = &scene.manifest.landscape;
+        let coast_view = coast::upload(
+            &device,
+            &queue,
+            &h_floats,
+            h_dim as usize,
+            terrain.ocean_height,
+            [
+                (terrain.grid_width - 1) as f32 * terrain.scale_x,
+                (terrain.grid_height - 1) as f32 * terrain.scale_y,
+            ],
+        );
+        drop(h_floats);
         let global_h_view = global_h_tex.create_view(&wgpu::TextureViewDescriptor::default());
         queue.submit(std::iter::empty());
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -785,6 +891,16 @@ impl MapRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -837,6 +953,10 @@ impl MapRenderer {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&ao_depth_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&coast_view),
+                },
             ],
         });
         let _ = nearest_clamp_sampler;
@@ -845,9 +965,10 @@ impl MapRenderer {
         // `ls_w0/1/2` weightmaps share `clamp_sampler` with hardware bilinear filtering.
 
         // --- Landscape 9-layer textures (2048x2048 texture_2d_array with mips for maximum 8K ground sharpness!) ---
-        println!("[GPU] Building 9-layer 2048x2048 biome albedo & normal texture arrays...");
+        println!("[GPU] Building 9-layer {arr_dim}x{arr_dim} biome albedo & normal texture arrays...");
+        if tile_dim < SUBTILE_DIM { println!("@@LIGHT_STAGE@@ Loading ground textures"); }
         let ls = &scene.manifest.landscape;
-        let arr_dim = 2048u32;
+
         let mut owned_textures: Vec<wgpu::Texture> = vec![
             shadow_tex,
             ao_depth_tex,
@@ -1011,7 +1132,7 @@ impl MapRenderer {
                 bgl_uni(2, wgpu::ShaderStages::FRAGMENT),
             ],
         });
-        let tone_init = [settings.exposure, settings.saturation, 0.0f32, 0.0f32];
+        let tone_init = settings.tone_uniforms();
         let tonemap_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tonemap_uni"),
             contents: bytemuck::cast_slice(&tone_init),
@@ -1037,27 +1158,7 @@ impl MapRenderer {
         });
 
         // --- Vertex layouts ---
-        let mesh_vbuf_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<MeshVertexBin>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 24, shader_location: 2 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 40, shader_location: 3 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm8x4, offset: 48, shader_location: 4 },
-            ],
-        };
-        let inst_vbuf_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 5 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 6 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 32, shader_location: 7 },
-                wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 48, shader_location: 8 },
-            ],
-        };
+        let (mesh_vbuf_layout, inst_vbuf_layout) = Self::mesh_layouts();
         let ls_vbuf_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LandscapeVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -1335,7 +1436,9 @@ impl MapRenderer {
 
         // Build Hardware Ray-Traced Path-Tracing pipeline if supported and enabled!
         let rt = if has_hw_rt && settings.use_rt {
+            if tile_dim < SUBTILE_DIM { println!("@@LIGHT_STAGE@@ Preparing ray tracing"); }
             Some(RtPipelineBundle::new(
+                tile_dim,
                 &device,
                 &queue,
                 scene,
@@ -1347,6 +1450,7 @@ impl MapRenderer {
                 &shadow_view,
                 &shadow_sampler,
                 &global_h_view,
+                &coast_view,
                 &clamp_sampler,
                 &ao_depth_view,
                 &mesh_pl,
@@ -1357,6 +1461,7 @@ impl MapRenderer {
         };
 
         let mut this = Self {
+            tile_dim,
             device,
             queue,
             adapter_name,
@@ -1423,7 +1528,7 @@ impl MapRenderer {
         let z_min = scene.manifest.world_min[2] - 10_000.0;
         let z_max = scene.manifest.world_max[2] + 10_000.0;
 
-        let Some(patch) = scene.build_landscape_patch(x0, y0, x1, y1, 4) else {
+        let Some(patch) = scene.build_landscape_patch(x0, y0, x1, y1, (8192 / self.tile_dim) as usize) else {
             return Ok(());
         };
         let lg = self.upload_landscape_patch(&patch);
@@ -1484,7 +1589,7 @@ impl MapRenderer {
         lg._t0.destroy();
         lg._t1.destroy();
         lg._t2.destroy();
-        println!("[RT] Baked 4096x4096 global landscape albedo map for O(1) GI bounce.");
+        println!("[RT] Baked global landscape albedo map for O(1) GI bounce.");
         Ok(())
     }
 
@@ -1500,9 +1605,10 @@ impl MapRenderer {
         world_x1: f32,
         world_y1: f32,
         out_dim: u32,
+        image_progress: bool,
     ) -> Result<Vec<u8>> {
         // Support crisp supersampled 512 / 1024 tiles by rendering one 2048 subtile and box-downsampling.
-        if out_dim > 0 && out_dim < SUBTILE_DIM && SUBTILE_DIM % out_dim == 0 {
+        if out_dim > 0 && out_dim < self.tile_dim && self.tile_dim % out_dim == 0 {
             let full_rgb = self.render_tile_rgb8(
                 scene,
                 settings,
@@ -1510,21 +1616,22 @@ impl MapRenderer {
                 world_y0,
                 world_x1,
                 world_y1,
-                SUBTILE_DIM,
+                self.tile_dim,
+                image_progress,
             )?;
             return Ok(downsample_rgb8_square(
                 &full_rgb,
-                SUBTILE_DIM as usize,
+                self.tile_dim as usize,
                 out_dim as usize,
             ));
         }
-        if out_dim == 0 || out_dim % SUBTILE_DIM != 0 {
+        if out_dim == 0 || out_dim % self.tile_dim != 0 {
             bail!(
-                "out_dim ({out_dim}) must be 512, 1024, or a positive multiple of {SUBTILE_DIM}"
+                "out_dim ({out_dim}) must be 512, 1024, or a positive multiple of {}", self.tile_dim
             );
         }
 
-        let sub_grid = out_dim / SUBTILE_DIM;
+        let sub_grid = out_dim / self.tile_dim;
         let sub_world_w = (world_x1 - world_x0) / sub_grid as f32;
         let sub_world_h = (world_y1 - world_y0) / sub_grid as f32;
         let mut tile_rgb = vec![0u8; (out_dim as usize) * (out_dim as usize) * 3];
@@ -1538,13 +1645,7 @@ impl MapRenderer {
         } else {
             self.cache.set_texture_caps(1024, 512);
         }
-        let ls_step = if cm_per_px > 250.0 {
-            4
-        } else if cm_per_px > 120.0 {
-            2
-        } else {
-            1
-        };
+        let ls_step = landscape_step(cm_per_px);
 
         for sy in 0..sub_grid {
             let sy0 = world_y0 + sy as f32 * sub_world_h;
@@ -1552,15 +1653,18 @@ impl MapRenderer {
             for sx in 0..sub_grid {
                 let sx0 = world_x0 + sx as f32 * sub_world_w;
                 let sx1 = sx0 + sub_world_w;
+                crate::emit_stage(
+                    image_progress, 2, "Rendering image", sy * sub_grid + sx, sub_grid * sub_grid,
+                );
                 self.cache.begin_tile(&self.device);
 
                 let sub_rgba = self.render_subtile(scene, settings, sx0, sy0, sx1, sy1, ls_step)?;
 
-                // Blit SUBTILE_DIM x SUBTILE_DIM RGBA8 -> out_dim x out_dim RGB8
-                let dst_x0 = (sx * SUBTILE_DIM) as usize;
-                let dst_y0 = (sy * SUBTILE_DIM) as usize;
+                // Blit self.tile_dim x self.tile_dim RGBA8 -> out_dim x out_dim RGB8
+                let dst_x0 = (sx * self.tile_dim) as usize;
+                let dst_y0 = (sy * self.tile_dim) as usize;
                 let out_w = out_dim as usize;
-                let sub_w = SUBTILE_DIM as usize;
+                let sub_w = self.tile_dim as usize;
                 for row in 0..sub_w {
                     let src_row = &sub_rgba[row * sub_w * 4..(row + 1) * sub_w * 4];
                     let dst_off = ((dst_y0 + row) * out_w + dst_x0) * 3;
@@ -1590,9 +1694,7 @@ impl MapRenderer {
         if self.rt.is_some() && settings.style_mode == 0 {
             return self.render_subtile_rt(scene, settings, x0, y0, x1, y1, ls_step);
         }
-        let az = settings.sun_azimuth_deg.to_radians();
-        let el = settings.sun_elevation_deg.to_radians();
-        let sun_dir = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
+        let sun_dir = settings.sun_direction();
 
         let z_min = scene.manifest.world_min[2] - 10_000.0;
         let z_max = (scene.manifest.world_max[2] + 45_000.0).max(scene.manifest.landscape.ocean_height + 85_000.0);
@@ -1631,15 +1733,15 @@ impl MapRenderer {
         let ls = &scene.manifest.landscape;
         let ls_world_w = (ls.grid_width - 1) as f32 * ls.scale_x;
         let ls_world_h = (ls.grid_height - 1) as f32 * ls.scale_y;
-        let sub_px_cm = (x1 - x0) / SUBTILE_DIM as f32;
+        let sub_px_cm = (x1 - x0) / self.tile_dim as f32;
 
         let cam_uni = CameraUniforms {
             view_proj,
             light_view_proj,
             sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0005],
-            sun_color: [10.50, 9.95, 8.85, 1.0],
-            sky_color: [0.34, 0.48, 0.72, 0.26],
-            ground_color: [0.16, 0.14, 0.08, settings.exposure],
+            sun_color: [settings.sun_color[0], settings.sun_color[1], settings.sun_color[2], 1.0],
+            sky_color: [0.34, 0.48, 0.72, 0.26 + 0.34 * settings.overcast_factor],
+            ground_color: [0.16, 0.14, 0.08, settings.sun_half_angle_deg.to_radians()],
             landscape_bounds: [
                 ls.origin_x,
                 ls.origin_y,
@@ -1673,7 +1775,7 @@ impl MapRenderer {
         self.queue
             .write_buffer(&self.ao_cam_buf, 0, bytemuck::bytes_of(&ao_cam_uni));
 
-        let tone_uni = [settings.exposure, settings.saturation, 0.0f32, 0.0f32];
+        let tone_uni = settings.tone_uniforms();
         self.queue
             .write_buffer(&self.tonemap_buf, 0, bytemuck::cast_slice(&tone_uni));
 
@@ -1865,8 +1967,8 @@ impl MapRenderer {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: SUBTILE_DIM,
-                    height: SUBTILE_DIM,
+                    width: self.tile_dim,
+                    height: self.tile_dim,
                     depth_or_array_layers: 1,
                 },
             );
@@ -1943,12 +2045,12 @@ impl MapRenderer {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.readback_bytes_per_row),
-                    rows_per_image: Some(SUBTILE_DIM),
+                    rows_per_image: Some(self.tile_dim),
                 },
             },
             wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: self.tile_dim,
+                height: self.tile_dim,
                 depth_or_array_layers: 1,
             },
         );
@@ -1965,10 +2067,10 @@ impl MapRenderer {
         rx.recv()??;
 
         let mapped = slice.get_mapped_range()?;
-        let mut rgba = vec![0u8; (SUBTILE_DIM as usize) * (SUBTILE_DIM as usize) * 4];
-        let row_bytes = (SUBTILE_DIM * 4) as usize;
+        let mut rgba = vec![0u8; (self.tile_dim as usize) * (self.tile_dim as usize) * 4];
+        let row_bytes = (self.tile_dim * 4) as usize;
         let stride = self.readback_bytes_per_row as usize;
-        for y in 0..SUBTILE_DIM as usize {
+        for y in 0..self.tile_dim as usize {
             rgba[y * row_bytes..(y + 1) * row_bytes]
                 .copy_from_slice(&mapped[y * stride..y * stride + row_bytes]);
         }
@@ -2082,7 +2184,7 @@ impl MapRenderer {
         }
     }
 
-    pub fn needs_block_flush(&self, scene: &Scene, prep: &PreparedTileCpu) -> bool {
+    pub fn needs_block_flush(&self, scene: &Scene, settings: &RenderSettings, prep: &PreparedTileCpu) -> bool {
         if prep.is_pure_ocean {
             return false;
         }
@@ -2090,12 +2192,24 @@ impl MapRenderer {
             return false;
         };
         rt.rt_scene
-            .will_rebuild_block(scene, prep.x0, prep.y0, prep.x1, prep.y1)
+            .will_rebuild_block(scene, prep.x0, prep.y0, prep.x1, prep.y1, settings.sun_direction())
     }
 
-    /// Submits a CPU-prepared RT tile into `readback_bufs[slot]` in ONE single Vulkan queue submission
-    /// and immediately returns an `InFlightTile` WITHOUT blocking the GPU!
-    /// Call `harvest_in_flight_rgb8` on the PREVIOUS tile while the RX 9070 XT executes this tile at 100%!
+    fn yield_gpu(&self, encoder: wgpu::CommandEncoder, last_pause: &mut std::time::Instant) -> Result<wgpu::CommandEncoder> {
+        self.queue.submit([encoder.finish()]);
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        // Always drain each strip, but avoid charging a fixed sleep for every
+        // fast sky/water strip. Heavy strips still get the full desktop break.
+        if last_pause.elapsed() >= std::time::Duration::from_millis(7) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            *last_pause = std::time::Instant::now();
+        }
+        Ok(self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rt_interactive_batch"),
+        }))
+    }
+
+    /// Interactive jobs pace the compute work within each tile.
     pub fn submit_prepared_tile_rt(
         &mut self,
         scene: &Scene,
@@ -2103,11 +2217,10 @@ impl MapRenderer {
         prep: PreparedTileCpu,
         slot: usize,
     ) -> Result<InFlightTile> {
+        let gbuf_dim = self.tile_dim + 2 * GUARD_PX;
         self.cache.begin_tile(&self.device);
 
-        let az = settings.sun_azimuth_deg.to_radians();
-        let el = settings.sun_elevation_deg.to_radians();
-        let sun_dir = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
+        let sun_dir = settings.sun_direction();
         // Calibrated sun radiance (default Reference midday [9.60, 8.95, 7.65] or preset-tuned)
         let sun_color = [
             settings.sun_color[0],
@@ -2139,10 +2252,10 @@ impl MapRenderer {
         let base_cam_uni = CameraUniforms {
             view_proj,
             light_view_proj: view_proj,
-            sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 0.0005],
+            sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], settings.sun_samples as f32],
             sun_color,
             sky_color: [0.34, 0.48, 0.72, settings.overcast_factor],
-            ground_color: [0.16, 0.14, 0.08, settings.exposure],
+            ground_color: [0.16, 0.14, 0.08, settings.sun_half_angle_deg.to_radians()],
             landscape_bounds,
             water_params: [
                 ls.ocean_height,
@@ -2161,7 +2274,7 @@ impl MapRenderer {
         self.queue
             .write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(&base_cam_uni));
 
-        let tone_uni = [settings.exposure, settings.saturation, 0.0f32, 0.0f32];
+        let tone_uni = settings.tone_uniforms();
         self.queue
             .write_buffer(&self.tonemap_buf, 0, bytemuck::cast_slice(&tone_uni));
 
@@ -2238,8 +2351,8 @@ impl MapRenderer {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::Extent3d {
-                        width: SUBTILE_DIM,
-                        height: SUBTILE_DIM,
+                        width: self.tile_dim,
+                        height: self.tile_dim,
                         depth_or_array_layers: 1,
                     },
                 );
@@ -2307,7 +2420,7 @@ impl MapRenderer {
         }
 
         // === LAND / COASTAL TILE FULL HARDWARE PATH-TRACED PIPELINE ===
-        // 1. Incrementally update TLAS (block static [0..static] stays cached across all 16 tiles!)
+        // 1. Incrementally update TLAS (keep static instances cached within a block)
         {
             let rt = self.rt.as_mut().unwrap();
             rt.rt_scene.prepare_tile_tlas(
@@ -2331,8 +2444,8 @@ impl MapRenderer {
             self.queue
                 .write_buffer(&rt.gbuf_cam_buf, 0, bytemuck::bytes_of(&gbuf_cam_uni));
 
-            let dx_per_px = (prep.px1 - prep.px0) / GBUF_DIM as f32;
-            let dy_per_px = (prep.py1 - prep.py0) / GBUF_DIM as f32;
+            let dx_per_px = (prep.px1 - prep.px0) / gbuf_dim as f32;
+            let dy_per_px = (prep.py1 - prep.py0) / gbuf_dim as f32;
             let global_px_ox = (prep.px0 / dx_per_px).round() as i32;
             let global_px_oy = (prep.py0 / dy_per_px).round() as i32;
 
@@ -2357,7 +2470,7 @@ impl MapRenderer {
                     settings.gi_samples.max(1) as f32,
                 ],
                 landscape_bounds,
-                dims_origin: [GBUF_DIM as i32, GBUF_DIM as i32, global_px_ox, global_px_oy],
+                dims_origin: [gbuf_dim as i32, gbuf_dim as i32, global_px_ox, global_px_oy],
                 extra: [ls.ocean_height, settings.overcast_factor, 0.0, 0.0],
             };
             self.queue
@@ -2367,7 +2480,7 @@ impl MapRenderer {
             for (i, &st) in steps.iter().enumerate() {
                 let dn_uni = DenoiseUniformsGpu {
                     params: [st, 0.0, prep.px_cm, 1.0],
-                    dims: [GBUF_DIM as i32, GBUF_DIM as i32, i as i32, 0],
+                    dims: [gbuf_dim as i32, gbuf_dim as i32, i as i32, 0],
                 };
                 self.queue
                     .write_buffer(&rt.dn_uni_bufs[i], 0, bytemuck::bytes_of(&dn_uni));
@@ -2497,9 +2610,20 @@ impl MapRenderer {
         }
 
         // === PASS 2: Hardware Vulkan Ray-Traced Path Tracing (Soft Sun + 3D Sky + 1-Bounce GI) ===
-        let wg_x = (GBUF_DIM + 7) / 8;
-        let wg_y = (GBUF_DIM + 7) / 8;
-        {
+        let wg_x = (gbuf_dim + 7) / 8;
+        let wg_y = (gbuf_dim + 7) / 8;
+        let mut last_pause = std::time::Instant::now();
+        // Leave room for the compositor between expensive batches. The
+        // uniform offset advances only after submitting the preceding strip.
+        if settings.interactive {
+            encoder = self.yield_gpu(encoder, &mut last_pause)?;
+        }
+        for (start, rows) in trace_strips(wg_y, settings.interactive) {
+            if start > 0 {
+                let offset = std::mem::offset_of!(PtUniformsGpu, extra) as u64 + 8;
+                let first_row = (start * 8) as f32;
+                self.queue.write_buffer(&rt.pt_uni_buf, offset, bytemuck::bytes_of(&first_row));
+            }
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("rt_pathtrace_pass"),
                 timestamp_writes: None,
@@ -2507,7 +2631,11 @@ impl MapRenderer {
             cpass.set_pipeline(&rt.pt_pipe);
             cpass.set_bind_group(0, &rt.rt_scene.rt_bg, &[]);
             cpass.set_bind_group(1, &rt.pt_io_bg, &[]);
-            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+            cpass.dispatch_workgroups(wg_x, rows, 1);
+            drop(cpass);
+            if settings.interactive {
+                encoder = self.yield_gpu(encoder, &mut last_pause)?;
+            }
         }
 
         // === PASS 3: Seamless 4-Pass Contact-Hardening Edge-Stopping À-Trous Denoiser (step = 1, 2, 4, 8) ===
@@ -2554,6 +2682,10 @@ impl MapRenderer {
             pass.draw(0..3, 0..1);
         }
 
+        if settings.interactive {
+            encoder = self.yield_gpu(encoder, &mut last_pause)?;
+        }
+
         // === PASS 5: Hardware Ray-Traced Water, Rivers, Lakes, Waterfalls, Foam & Dome Glass ===
         if water_arena.inst_buf.is_some() || view_arena.inst_buf.is_some() {
             encoder.copy_texture_to_texture(
@@ -2570,8 +2702,8 @@ impl MapRenderer {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: SUBTILE_DIM,
-                    height: SUBTILE_DIM,
+                    width: self.tile_dim,
+                    height: self.tile_dim,
                     depth_or_array_layers: 1,
                 },
             );
@@ -2684,12 +2816,12 @@ impl MapRenderer {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(self.readback_bytes_per_row),
-                    rows_per_image: Some(SUBTILE_DIM),
+                    rows_per_image: Some(self.tile_dim),
                 },
             },
             wgpu::Extent3d {
-                width: SUBTILE_DIM,
-                height: SUBTILE_DIM,
+                width: self.tile_dim,
+                height: self.tile_dim,
                 depth_or_array_layers: 1,
             },
         );
@@ -2718,7 +2850,7 @@ impl MapRenderer {
 
         let rb = &self.readback_bufs[in_flight.slot];
         let mapped = rb.slice(..).get_mapped_range()?;
-        let dim = SUBTILE_DIM as usize;
+        let dim = self.tile_dim as usize;
         let stride = self.readback_bytes_per_row as usize;
         let mut rgb = vec![0u8; dim * dim * 3];
         for y in 0..dim {
@@ -2753,7 +2885,7 @@ impl MapRenderer {
 
         let rb = &self.readback_bufs[in_flight.slot];
         let mapped = rb.slice(..).get_mapped_range()?;
-        let dim = SUBTILE_DIM as usize;
+        let dim = self.tile_dim as usize;
         let row_bytes = dim * 4;
         let stride = self.readback_bytes_per_row as usize;
         let mut rgba = vec![0u8; dim * row_bytes];
@@ -3569,6 +3701,16 @@ fn upload_array_slice_with_mips(
 #[cfg(test)]
 mod rt_smoke_tests {
     use wgpu::util::DeviceExt;
+
+    #[test]
+    fn interactive_batches_cover_every_row_once() {
+        for groups in [1, 6, 19, (super::SUBTILE_DIM + 2 * super::GUARD_PX).div_ceil(8)] {
+            let strips = super::trace_strips(groups, true);
+            let covered = strips.flat_map(|(start, len)| start..start + len);
+            assert!(covered.eq(0..groups));
+            assert!(super::trace_strips(groups, false).eq([(0, groups)]));
+        }
+    }
 
     #[test]
     fn rx9070xt_hardware_ray_query_alpha_and_vertex_return() {

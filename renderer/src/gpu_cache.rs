@@ -115,6 +115,7 @@ pub struct GpuCache {
     max_tex_bytes: usize,
     max_albedo_dim: u32,
     max_aux_dim: u32,
+    depth_only: bool,
     pending_upload_bytes: usize,
     frame_counter: u64,
 }
@@ -309,9 +310,16 @@ impl GpuCache {
             max_tex_bytes,
             max_albedo_dim: 1024,
             max_aux_dim: 512,
+            depth_only: false,
             pending_upload_bytes: 0,
             frame_counter: 1,
         }
+    }
+
+    pub fn for_depth(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let mut cache = Self::new(device, queue, 1536 * 1024 * 1024, 512 * 1024 * 1024);
+        cache.depth_only = true;
+        cache
     }
 
     pub fn set_texture_caps(&mut self, max_albedo_dim: u32, max_aux_dim: u32) {
@@ -531,13 +539,17 @@ impl GpuCache {
             let alb_cap = self.max_albedo_dim;
             let aux_cap = self.max_aux_dim;
             let mask_is_srgb = entry.multi_layer_kind == 2; // M_MasterModularBuilding_V2 Dirt_Mask is sRGB; Rock/Regional masks are linear
-            self.ensure_texture(device, queue, scene, entry.base_color_tex, true, alpha_preserve, alb_cap);
-            self.ensure_texture(device, queue, scene, entry.normal_tex, false, false, aux_cap);
-            self.ensure_texture(device, queue, scene, entry.orm_tex, false, false, aux_cap);
-            self.ensure_texture(device, queue, scene, entry.opacity_tex, false, true, alb_cap);
-            self.ensure_texture(device, queue, scene, entry.layer_b_tex, true, false, alb_cap);
-            self.ensure_texture(device, queue, scene, entry.layer_c_tex, true, false, alb_cap);
-            self.ensure_texture(device, queue, scene, entry.mask_tex, mask_is_srgb, false, alb_cap);
+            if !self.depth_only || entry.use_opacity {
+                self.ensure_texture(device, queue, scene, entry.base_color_tex, true, alpha_preserve, alb_cap);
+                self.ensure_texture(device, queue, scene, entry.opacity_tex, false, true, alb_cap);
+            }
+            if !self.depth_only {
+                self.ensure_texture(device, queue, scene, entry.normal_tex, false, false, aux_cap);
+                self.ensure_texture(device, queue, scene, entry.orm_tex, false, false, aux_cap);
+                self.ensure_texture(device, queue, scene, entry.layer_b_tex, true, false, alb_cap);
+                self.ensure_texture(device, queue, scene, entry.layer_c_tex, true, false, alb_cap);
+                self.ensure_texture(device, queue, scene, entry.mask_tex, mask_is_srgb, false, alb_cap);
+            }
 
             let has_normal = entry.normal_tex != INVALID_ID
                 && self.textures.get(&(entry.normal_tex, false, false)).and_then(|o| o.as_ref()).is_some();

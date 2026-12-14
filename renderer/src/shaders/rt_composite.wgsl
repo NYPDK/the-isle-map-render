@@ -111,7 +111,7 @@ fn fs_composite(in: VsOut, @builtin(sample_index) sample_idx: u32) -> FsOut {
 
     // Choose per-sample shadow cleanly on MSAA depth-split edges (grass blades & foliage silhouettes!)
     var shadow = sh_sample.x;
-    if (sh_sample.w > 0.0 && d_sample > sh_sample.w) {
+    if ((u32(sh_sample.w) & (1u << sample_idx)) != 0u) {
         shadow = sh_sample.y;
     }
 

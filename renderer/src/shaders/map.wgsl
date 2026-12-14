@@ -16,7 +16,7 @@ struct CameraUniforms {
     sun_dir: vec4<f32>,          // xyz = unit vector TO sun, w = shadow bias
     sun_color: vec4<f32>,        // rgb = sun radiance, w = shadow strength
     sky_color: vec4<f32>,        // rgb = hemisphere sky color, w = ambient intensity
-    ground_color: vec4<f32>,     // rgb = earth bounce color, w = exposure
+    ground_color: vec4<f32>,     // rgb = earth bounce color, w = light radius in radians
     landscape_bounds: vec4<f32>, // x=origin_x, y=origin_y, z=inv_world_w, w=inv_world_h
     water_params: vec4<f32>,     // x=ocean_height, y=wetness_blend, z=style_mode (0=realistic,1=unlit,2=topo), w=tile_world_size
     ao_bounds: vec4<f32>,        // x=ao_x0, y=ao_y0, z=inv_ao_w, w=inv_ao_h
@@ -75,10 +75,10 @@ fn sample_shadow(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {
         return 1.0;
     }
 
-    let texel = 1.0 / 4096.0;
+    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
     // Deterministic world-space rotation (identical across tile seams!)
     let rot = hash21(floor(world_pos.xy * 0.125)) * 6.2831853;
-    let radius = 2.0 * texel;
+    let radius = clamp(2.0 * sqrt(cam.ground_color.w / 0.0096), 0.85, 7.0) * texel;
     var sum = 0.0;
 
     for (var i = 0; i < 16; i++) {
@@ -444,6 +444,41 @@ fn apply_desat(c: vec3<f32>, d: f32) -> vec3<f32> {
     return max(mix(c, vec3<f32>(luma), d), vec3<f32>(0.0));
 }
 
+// Both color and surface depth use the same opacity cutoff for leaf cards and fences.
+fn sample_visible_base(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> vec4<f32> {
+    let bc_sample = textureSampleGrad(mat_base_tex, mat_sampler, uv, uv_dx, uv_dy);
+
+    let use_opacity = (mat.flags.x & 1u) != 0u;
+    let has_op_tex = (mat.flags.x & 2u) != 0u;
+    if (use_opacity) {
+        var alpha = bc_sample.a;
+        if (has_op_tex) {
+            alpha = textureSampleGrad(mat_op_tex, mat_sampler, uv, uv_dx, uv_dy).r;
+        }
+        if (alpha < mat.pbr_params.z) {
+            discard;
+        }
+    }
+    return bc_sample;
+}
+
+@vertex
+fn vs_surface_terrain(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return cam.light_view_proj * vec4<f32>(pos, 1.0);
+}
+
+@fragment
+fn fs_surface_mesh(in: MeshVertOut) {
+    let sx = mat.pbr_params.w;
+    let sy = select(sx, mat.extra_params.z, mat.extra_params.z > 0.001);
+    let uv = select(in.uv * vec2<f32>(sx, sy), in.world_pos.xy / max(1.0, mat.extra_params.y), mat.extra_params.y > 1.0);
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    if ((mat.flags.x & 1u) != 0u) {
+        _ = sample_visible_base(uv, dx, dy);
+    }
+}
+
 fn eval_mesh_surface(in: MeshVertOut, front_facing: bool) -> MeshSurface {
     // Compute all screen-space derivatives in uniform control flow BEFORE any conditional branches!
     let uv0_dx = dpdx(in.uv);
@@ -465,19 +500,7 @@ fn eval_mesh_surface(in: MeshVertOut, front_facing: bool) -> MeshSurface {
         uv_dy = wp_dy * inv_wa;
     }
 
-    let bc_sample = textureSampleGrad(mat_base_tex, mat_sampler, uv, uv_dx, uv_dy);
-
-    let use_opacity = (mat.flags.x & 1u) != 0u;
-    let has_op_tex = (mat.flags.x & 2u) != 0u;
-    if (use_opacity) {
-        var alpha = bc_sample.a;
-        if (has_op_tex) {
-            alpha = textureSampleGrad(mat_op_tex, mat_sampler, uv, uv_dx, uv_dy).r;
-        }
-        if (alpha < mat.pbr_params.z) {
-            discard;
-        }
-    }
+    let bc_sample = sample_visible_base(uv, uv_dx, uv_dy);
 
     let is_foliage = ((mat.flags.x & 16u) != 0u) || ((in.inst_flags & 4u) != 0u);
     let is_grass = (in.inst_flags & 16u) != 0u;
@@ -711,11 +734,14 @@ fn fs_mesh(in: MeshVertOut, @builtin(front_facing) front_facing: bool) -> @locat
 
 @fragment
 fn fs_mesh_gbuf(in: MeshVertOut, @builtin(front_facing) front_facing: bool) -> GbufOut {
+    // Raster derivatives give the actual face plane for ray offsets, while
+    // the separate shading normal still preserves smooth material detail.
+    let face_n = normalize(cross(dpdx(in.world_pos), dpdy(in.world_pos)));
     let s = eval_mesh_surface(in, front_facing);
     var out: GbufOut;
     out.gb0 = vec4<f32>(s.albedo, s.roughness);
     out.gb1 = vec4<f32>(s.shade_n, pack_gbuf_meta(s.metallic, s.is_foliage, s.is_grass, false));
-    out.gb2 = vec4<f32>(s.geo_n, select(s.ao, s.ss_amt, s.is_foliage));
+    out.gb2 = vec4<f32>(select(face_n, s.geo_n, s.is_foliage), select(s.ao, s.ss_amt, s.is_foliage));
     return out;
 }
 
@@ -1070,11 +1096,14 @@ fn fs_landscape(in: LsVertOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_landscape_gbuf(in: LsVertOut) -> GbufOut {
+    // Raster derivatives give the actual face plane for ray offsets, while
+    // the separate shading normal still preserves smooth material detail.
+    let face_n = normalize(cross(dpdx(in.world_pos), dpdy(in.world_pos)));
     let s = eval_landscape_surface(in);
     var out: GbufOut;
     out.gb0 = vec4<f32>(s.albedo, s.roughness);
     out.gb1 = vec4<f32>(s.shade_n, pack_gbuf_meta(0.0, false, false, true));
-    out.gb2 = vec4<f32>(s.geo_n, 1.0);
+    out.gb2 = vec4<f32>(face_n, 1.0);
     return out;
 }
 
@@ -1247,36 +1276,12 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
     // ========================================================================
     // PHOTOREALISTIC AERIAL SATELLITE WATER OPTICS (Ocean, Rivers, Lakes, Swamps)
     // ========================================================================
-    // Smooth 2-ring Gaussian ocean depth (120m + 280m, zero center delta) eliminates any
-    // underwater proxy-trench hard edges while preserving razor-sharp 0..3.5m reef/beach shallows!
-    var smooth_depth_m = depth_m;
+    var coast = vec2<f32>(0.0, depth_m);
     if (water_kind == 1u) {
-        let r1 = 12000.0 * cam.landscape_bounds.z;
-        let r2 = 28000.0 * cam.landscape_bounds.z;
-        let mn = vec2<f32>(0.0005);
-        let mx = vec2<f32>(0.9995);
-        var s1 = 0.0;
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r1,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r1,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0,  r1), mn, mx), 0.0).r, in.world_pos.z);
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0, -r1), mn, mx), 0.0).r, in.world_pos.z);
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r1,  r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r1,  r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r1, -r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s1 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r1, -r1) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        var s2 = 0.0;
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r2,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r2,  0.0), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0,  r2), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( 0.0, -r2), mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r2,  r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r2,  r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>( r2, -r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        s2 += min(textureSampleLevel(global_height_tex, clamp_sampler, clamp(h_uv + vec2<f32>(-r2, -r2) * 0.707, mn, mx), 0.0).r, in.world_pos.z);
-        let avg_z = (s1 * 0.55 + s2 * 0.45) * 0.125;
-        smooth_depth_m = max(0.0, (in.world_pos.z - avg_z) * 0.01);
+        coast = coast_sample(h_uv);
     }
-
+    let smooth_depth_m = coast.y;
+    let ocean_exposure = smoothstep(0.8, 5.5, smooth_depth_m);
     let is_tidal_river = (water_kind == 4u) && (abs(in.world_pos.z - cam.water_params.x) < 90.0) && (in.world_pos.x < 40000.0);
 
     // Default: Ocean (kind == 1): crystal-clear tropical reef shallows -> rich coastal marine teal -> deep pelagic sapphire-navy!
@@ -1284,7 +1289,7 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
     var mid_color    = vec3<f32>(0.0045, 0.024, 0.048);
     var deep_color   = vec3<f32>(0.0018, 0.0108, 0.035);
     var extinction   = vec3<f32>(2.30, 1.25, 0.98);
-    var foam_dist_m  = 1.15;
+    var foam_dist_m  = 1.80;
     var foam_str     = 0.52;
     var shadow_floor = 0.22;
     var glint_str    = 0.36;
@@ -1363,23 +1368,20 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
         col = mix(col, dw_col, dw_mask);
     }
 
-    // Multi-scale organic wave normals (calmer glassy ripples in shallow coves/lagoons, sweeping swells in open ocean!)
+    // Water surface normals and shallow surf
     var wn = vec3<f32>(0.0, 0.0, 1.0);
-    var crest = 0.0;
+    var surf = 0.0;
     if (water_kind == 1u) {
-        let shelter = mix(0.30, 1.0, smoothstep(0.6, 5.5, depth_m));
-        let ws = ocean_wave_sample(in.world_pos.xy, px_cm, 1.0, 0.31 * shelter);
+        let ws = coastal_waves(in.world_pos.xy, h_uv, cam.landscape_bounds.zw, px_cm, coast.x, depth_m, ocean_exposure);
         wn = ws.normal;
-        crest = ws.crest * shelter;
+        surf = ws.breaker;
     } else if (water_kind == 4u) {
         let ws = ocean_wave_sample(in.world_pos.xy, px_cm, 2.8, 0.21);
         wn = ws.normal;
-        crest = ws.crest * 0.4;
     } else {
         // Calm lakes & swamps with gentle organic wind catspaws
         let ws = ocean_wave_sample(in.world_pos.xy, px_cm, 2.0, 0.14);
         wn = ws.normal;
-        crest = 0.0;
     }
 
     let l = normalize(cam.sun_dir.xyz);
@@ -1387,14 +1389,10 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
     let h = normalize(l + v);
     let shadow = sample_shadow(in.world_pos, wn);
 
-    // Subtle realistic wave-slope shading + delicate emerald-teal subsurface glow on windward ocean swells
+    // Surface shading follows the normal without a separate crest glow.
     let ndl_w = clamp(dot(wn, l), 0.0, 1.0);
     let wave_shade = mix(0.84, 1.18, smoothstep(0.45, 0.90, ndl_w));
     col *= wave_shade;
-    if (water_kind == 1u) {
-        let sss_crest = smoothstep(0.74, 1.22, crest) * smoothstep(0.55, 0.90, ndl_w) * shadow;
-        col += vec3<f32>(0.006, 0.028, 0.036) * sss_crest * 0.58;
-    }
 
     // Physical Fresnel zenith-sky reflection + crisp dual-lobe sun specular glitter
     let ndv = max(dot(wn, v), 0.0);
@@ -1411,15 +1409,8 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
     }
 
     col *= mix(shadow_floor, 1.0, shadow) * water_ao;
-    col = mix(col, sky_refl * water_ao, fresnel) + broad_spec + sharp_glint;
-
-    // Very subtle open-ocean whitecap flecks on only the highest windward swells (ocean only!)
-    if (water_kind == 1u && depth_m > 3.5) {
-        let wc_n = value_noise(in.world_pos.xy * 0.0075 + vec2<f32>(3.7, 9.1));
-        let wc = smoothstep(1.12, 1.34, crest) * smoothstep(0.68, 0.90, wc_n) * 0.34;
-        let wc_col = vec3<f32>(0.86, 0.92, 0.96) * mix(0.30, 1.0, shadow);
-        col = mix(col, wc_col, wc);
-    }
+    let sheen = select(broad_spec + sharp_glint, ocean_sheen(broad_spec), water_kind == 1u);
+    col = mix(col, sky_refl * water_ao, fresnel) + sheen;
 
     // Organic lacy breaking shoreline surf & coastal whitewater along beaches, reefs & headlands!
     if (depth_m < foam_dist_m && depth_m > 0.01) {
@@ -1428,7 +1419,8 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
         let shore_t = 1.0 - depth_m / foam_dist_m;
         let wash = smoothstep(0.60, 0.95, shore_t + (f_n1 - 0.5) * 0.28) * (0.55 + 0.45 * f_n2);
         let wave_band = value_noise(in.world_pos.xy * 0.0038 + vec2<f32>(depth_m * 1.4, -depth_m * 0.9));
-        let breaker = smoothstep(0.58, 0.88, wave_band) * smoothstep(0.10, 0.58, shore_t) * smoothstep(0.38, 0.78, f_n1) * 0.58;
+        let bank = smoothstep(0.58, 0.88, wave_band) * smoothstep(0.10, 0.58, shore_t) * smoothstep(0.38, 0.78, f_n1) * 0.58;
+        let breaker = select(bank, surf * (0.35 + 0.65 * f_n2), water_kind == 1u);
         let foam = clamp((wash + breaker) * foam_str, 0.0, 0.86);
         let foam_lit = vec3<f32>(0.92, 0.96, 0.99) * mix(0.28, 1.0, shadow);
         col = mix(col, foam_lit, foam);
@@ -1442,7 +1434,14 @@ fn fs_water(in: MeshVertOut) -> @location(0) vec4<f32> {
 // ============================================================================
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(1) var hdr_sampler: sampler;
-@group(0) @binding(2) var<uniform> tone_params: vec4<f32>; // x=exposure, y=saturation
+struct ToneParams {
+    adjust: vec4<f32>,  // exposure, saturation, contrast, warmth
+    sky: vec4<f32>,     // time-of-day tint and mist
+    low: vec4<f32>,     // shadows and palette strength
+    mid: vec4<f32>,     // midtones and poster levels
+    high: vec4<f32>,
+}
+@group(0) @binding(2) var<uniform> tone_params: ToneParams;
 
 struct ToneOut {
     @builtin(position) pos: vec4<f32>,
@@ -1499,9 +1498,30 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_tonemap(in: ToneOut) -> @location(0) vec4<f32> {
-    var c = textureSample(hdr_tex, hdr_sampler, in.uv).rgb * tone_params.x;
-    c = aces_fitted_tonemap(c);
-    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-    c = clamp(mix(vec3<f32>(luma), c, tone_params.y), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(linear_to_srgb(c), 1.0);
+    let adjust = tone_params.adjust;
+    let sky = tone_params.sky;
+    let light = textureSample(hdr_tex, hdr_sampler, in.uv).rgb * adjust.x * sky.rgb;
+    let balance = vec3<f32>(1.0 + 0.38 * adjust.w, 1.0, 1.0 - 0.38 * adjust.w);
+    var c = aces_fitted_tonemap(light * balance);
+    let weights = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let luma = dot(c, weights);
+    c = saturate(mix(vec3<f32>(luma), c, adjust.y));
+    // Apply the grade to the whole image, including water. No tile-local inputs.
+    var rgb = linear_to_srgb(c);
+    if (adjust.z != 1.0) {
+        rgb = saturate((rgb - 0.45) * adjust.z + 0.45);
+    }
+    let levels = tone_params.mid.w;
+    if (levels >= 2.0) {
+        rgb = round(rgb * (levels - 1.0)) / (levels - 1.0);
+    }
+    if (tone_params.low.a > 0.0) {
+        let t = dot(rgb, weights);
+        let ink = mix(tone_params.low.rgb, tone_params.mid.rgb, min(t * 2.0, 1.0));
+        let color = mix(ink, tone_params.high.rgb, max(t * 2.0 - 1.0, 0.0));
+        rgb = mix(rgb, color, tone_params.low.a);
+    }
+    let mist = vec3<f32>(0.70, 0.79, 0.86) * sky.rgb;
+    rgb = mix(rgb, mist, sky.a * (1.0 - 0.6 * luma));
+    return vec4<f32>(rgb, 1.0);
 }

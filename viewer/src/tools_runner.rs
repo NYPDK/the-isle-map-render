@@ -1,9 +1,9 @@
-use crate::discovery::DiscoveredTools;
+use crate::discovery::{DiscoveredTools, default_input};
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::{Receiver, unbounded};
 use isle_navmesh::{
     CollisionScene, ExportCoordSpace, ExportOptions, NavArea, NavMesh, NavMeshConfig,
-    build_navmesh, export_geojson, export_glb, export_graph_json, export_obj_with_options,
+    builder::build_navmesh_with_progress, export_geojson, export_glb, export_graph_json, export_obj_with_options,
 };
 use std::collections::VecDeque;
 use std::fs::File;
@@ -30,11 +30,11 @@ pub enum ExtractorCommand {
 impl ExtractorCommand {
     pub fn label(self) -> &'static str {
         match self {
-            ExtractorCommand::Extract => "Extract Scene",
-            ExtractorCommand::ExportGrassField => "Export Grass Field",
-            ExtractorCommand::ExtractCollision => "Extract Collision",
-            ExtractorCommand::ExportOpen => "Export Open Scene",
-            ExtractorCommand::ExportCollisionOpen => "Export Collision Open",
+            ExtractorCommand::Extract => "Extract scene",
+            ExtractorCommand::ExportGrassField => "Export grass data",
+            ExtractorCommand::ExtractCollision => "Extract collision",
+            ExtractorCommand::ExportOpen => "Export scene",
+            ExtractorCommand::ExportCollisionOpen => "Export collision",
         }
     }
 
@@ -88,12 +88,9 @@ impl ExtractorUiConfig {
                 .dotnet
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "dotnet.exe" } else { "dotnet" })),
-            config_path: tools
-                .repo_root
-                .join("MapAES")
-                .join("keys_and_mappings.json"),
+            config_path: default_input(&tools.repo_root, "MapAES/keys_and_mappings.json"),
             map_path: "TheIsle/Content/TheIsle/Maps/Game/Gateway/Gateway.umap".to_string(),
-            input_dir: tools.repo_root.join("extracted").join("gateway"),
+            input_dir: default_input(&tools.repo_root, "extracted/gateway"),
             out_dir: tools.repo_root.join("extracted").join("gateway"),
             bounds: String::new(),
             mesh_format: "glb".to_string(),
@@ -108,6 +105,10 @@ impl ExtractorUiConfig {
             water_only: false,
             baked_collision: false,
         }
+    }
+
+    pub fn has_game_setup(&self, tools: &DiscoveredTools) -> bool {
+        tools.repo_root.join(&self.config_path).is_file()
     }
 
     pub fn build_cli_args(&self) -> Vec<String> {
@@ -206,7 +207,9 @@ pub struct ExtractorRunner {
     child: Arc<Mutex<Option<Child>>>,
     rx: Option<Receiver<ExtractorMsg>>,
     pub running: bool,
+    pub completed: bool,
     pub status: String,
+    pub(crate) progress: crate::progress::JobProgress,
     pub logs: VecDeque<String>,
 }
 
@@ -222,7 +225,9 @@ impl ExtractorRunner {
             child: Arc::new(Mutex::new(None)),
             rx: None,
             running: false,
+            completed: false,
             status: "Idle".to_string(),
+            progress: Default::default(),
             logs: VecDeque::new(),
         }
     }
@@ -237,6 +242,9 @@ impl ExtractorRunner {
     pub fn start(&mut self, cfg: &ExtractorUiConfig, tools: &DiscoveredTools) -> Result<()> {
         if self.running {
             bail!("Extractor task is already running");
+        }
+        if cfg.command.needs_game_config() && !cfg.has_game_setup(tools) {
+            bail!("Choose your keys_and_mappings.json file under Game setup.");
         }
         let app_args = cfg.build_cli_args();
         let mut cmd = if let Some(bin) = &tools.extractor_bin {
@@ -266,7 +274,12 @@ impl ExtractorRunner {
             bail!("Neither IsleMapExtractor binary nor extractor/IsleMapExtractor.csproj was found");
         };
 
-        cmd.current_dir(&tools.repo_root)
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08004000);
+        }
+        cmd.env("ISLE_STUDIO_PROGRESS", "1").current_dir(&tools.repo_root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -279,9 +292,16 @@ impl ExtractorRunner {
 
         let (tx, rx) = unbounded::<ExtractorMsg>();
         self.rx = Some(rx);
+        let action = match cfg.command {
+            ExtractorCommand::Extract | ExtractorCommand::ExtractCollision => "Extract",
+            _ => "Export",
+        };
+        self.progress.begin(action, "Starting extractor");
         self.running = true;
+        self.completed = false;
         self.status = format!("Running {}...", cfg.command.label());
-        self.push_log(format!(">>> extractor {}", app_args.join(" ")));
+        self.logs.clear();
+        self.push_log(cfg.command.label().to_string());
 
         if let Some(out) = stdout {
             let tx_c = tx.clone();
@@ -348,6 +368,8 @@ impl ExtractorRunner {
             *g = None;
         }
         self.running = false;
+        self.progress.finish(false);
+        self.rx = None;
         self.status = "Stopped".to_string();
     }
 
@@ -362,13 +384,33 @@ impl ExtractorRunner {
         for m in msgs {
             changed = true;
             match m {
-                ExtractorMsg::Log(line) => self.push_log(line),
+                ExtractorMsg::Log(line) => {
+                    if let Some(data) = line.strip_prefix("@@ISLE_PROGRESS@@ ")
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(data)
+                        && let Some(name) = value["name"].as_str()
+                    {
+                        self.progress.update(
+                            value["step"].as_u64().unwrap_or(2).clamp(1, 3) as u8,
+                            name,
+                            value["completed"].as_u64().unwrap_or(0),
+                            value["total"].as_u64().unwrap_or(0),
+                        );
+                    } else {
+                        self.push_log(line);
+                    }
+                }
                 ExtractorMsg::Exited { success, code } => {
                     self.running = false;
+                    self.progress.finish(success);
+                    self.completed = success;
                     self.status = if success {
                         "Completed successfully".to_string()
                     } else {
-                        format!("Failed (exit {:?})", code)
+                        match code {
+                            Some(2) => "Check Game setup and the log below.".into(),
+                            Some(n) => format!("Task failed (exit code {n}). See log."),
+                            None => "Extractor stopped unexpectedly. See log.".into(),
+                        }
                     };
                     self.push_log(format!("[Extractor] {}", self.status));
                 }
@@ -462,8 +504,8 @@ impl NavStudioConfig {
     pub fn new(repo_root: &Path) -> Self {
         let nav_dir = repo_root.join("output").join("gateway_navmesh");
         Self {
-            scene_dir: repo_root.join("extracted").join("gateway"),
-            collision_dir: repo_root.join("extracted").join("gateway_collision"),
+            scene_dir: default_input(repo_root, "extracted/gateway"),
+            collision_dir: default_input(repo_root, "extracted/gateway_collision"),
             build_out_dir: nav_dir.clone(),
             cell_size_cm: 50.0,
             export_obj_on_build: false,
@@ -479,6 +521,7 @@ impl NavStudioConfig {
 }
 
 pub enum NavStudioEvent {
+    Progress(u8, &'static str, usize, usize),
     Log(String),
     BuildDone(Result<PathBuf, String>),
     ExportDone(Result<String, String>),
@@ -488,6 +531,7 @@ pub struct NavStudioRunner {
     rx: Option<Receiver<NavStudioEvent>>,
     pub busy: bool,
     pub status: String,
+    pub(crate) progress: crate::progress::JobProgress,
     pub logs: VecDeque<String>,
 }
 
@@ -502,7 +546,8 @@ impl NavStudioRunner {
         Self {
             rx: None,
             busy: false,
-            status: "Ready (in-process Rust engine)".to_string(),
+            status: "Idle".to_string(),
+            progress: Default::default(),
             logs: VecDeque::new(),
         }
     }
@@ -527,6 +572,8 @@ impl NavStudioRunner {
         let (tx, rx) = unbounded::<NavStudioEvent>();
         self.rx = Some(rx);
         self.busy = true;
+        self.logs.clear();
+        self.progress.begin("Build", "Loading navigation data");
         self.status = "Building NavMesh in-process...".to_string();
         self.push_log(format!(
             "[NavMesh] Building from {} + {} (cell {:.0} cm)...",
@@ -551,16 +598,22 @@ impl NavStudioRunner {
                         cell_size_cm: cell_size,
                         ..NavMeshConfig::default()
                     };
-                    let (nav, stats) = build_navmesh(&cs, &nav_cfg)?;
+                    let report = |step, name, done, total| {
+                        let _ = tx.send(NavStudioEvent::Progress(step, name, done, total));
+                    };
+                    let (nav, stats) = build_navmesh_with_progress(&cs, &nav_cfg, report)?;
+                    report(3, "Saving navigation mesh", 0, 0);
                     let bin_path = out_dir.join("navmesh.bin");
                     nav.save(&bin_path)?;
                     let stats_path = out_dir.join("stats.json");
                     std::fs::write(&stats_path, serde_json::to_string_pretty(&stats)?)?;
+                    report(3, "Drawing navigation preview", 0, 0);
                     let preview_path = out_dir.join("navmesh_preview.png");
-                    let _ = write_navmesh_preview_png(&nav, &preview_path);
+                    write_navmesh_preview_png(&nav, &preview_path)?;
                     if also_obj {
                         let _ = tx.send(NavStudioEvent::Log("Exporting navmesh.obj...".into()));
-                        let _ = nav.export_obj(&out_dir.join("navmesh.obj"));
+                        report(3, "Saving navigation OBJ", 0, 0);
+                        nav.export_obj(&out_dir.join("navmesh.obj"))?;
                     }
                     let _ = tx.send(NavStudioEvent::Log(format!(
                         "Done in {:.1}s: {} polys, {} portals, {:.2} km^2 land -> {}",
@@ -604,6 +657,8 @@ impl NavStudioRunner {
         let (tx, rx) = unbounded::<NavStudioEvent>();
         self.rx = Some(rx);
         self.busy = true;
+        self.logs.clear();
+        self.progress.begin("Export", "Loading navigation data");
         self.status = format!("Exporting {}...", fmt.label());
         self.push_log(format!(
             "[NavExport] Exporting {} -> {}",
@@ -620,6 +675,7 @@ impl NavStudioRunner {
                         std::fs::create_dir_all(parent)?;
                     }
                     let nav = NavMesh::load(&bin_path)?;
+                    let _ = tx.send(NavStudioEvent::Progress(2, "Writing export", 0, 0));
                     let sum = match fmt {
                         NavExportFormat::Glb => export_glb(&nav, &out_path, &opts)?,
                         NavExportFormat::Obj => export_obj_with_options(&nav, &out_path, &opts)?,
@@ -664,9 +720,11 @@ impl NavStudioRunner {
         for ev in events {
             changed = true;
             match ev {
+                NavStudioEvent::Progress(step, name, done, total) => self.progress.update(step, name, done as u64, total as u64),
                 NavStudioEvent::Log(l) => self.push_log(l),
                 NavStudioEvent::BuildDone(res) => {
                     self.busy = false;
+                    self.progress.finish(res.is_ok());
                     match res {
                         Ok(path) => {
                             self.status = format!("Built & reloaded {}", path.display());
@@ -680,6 +738,7 @@ impl NavStudioRunner {
                 }
                 NavStudioEvent::ExportDone(res) => {
                     self.busy = false;
+                    self.progress.finish(res.is_ok());
                     match res {
                         Ok(msg) => self.status = msg,
                         Err(e) => {

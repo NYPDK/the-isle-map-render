@@ -30,9 +30,10 @@ snapshot_*.png
 *.rgba8
 *.r8
 
-# Python bytecode from reference readers
+# Python reference reader caches
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Local game paths, AES keys & UE5 game/mapping files (keep example template only)
 MapAES/*
@@ -55,9 +56,6 @@ vendor/
 extractor/bin/
 extractor/obj/
 target/
-renderer/target/
-viewer/target/
-navmesh/target/
 *.pdb
 
 # OS, editor & temporary files
@@ -67,7 +65,17 @@ navmesh/target/
 *.user
 *.suo
 *.tmp
+.*.tmp.png
 *.log
 *.rs.bk
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
 .DS_Store
 Thumbs.db
+
+# Local Studio render styles
+/styles/

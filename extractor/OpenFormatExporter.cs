@@ -109,6 +109,7 @@ public static class OpenFormatExporter
         if (!File.Exists(manifestPath))
             throw new FileNotFoundException($"Scene manifest not found: {manifestPath}");
 
+        Program.Progress("Reading scene data", step: 1);
         var manifest = JsonSerializer.Deserialize<SceneManifestJson>(File.ReadAllText(manifestPath))
             ?? throw new InvalidDataException("Failed to deserialize manifest.json");
         var materials = File.Exists(materialsPath)
@@ -144,6 +145,7 @@ public static class OpenFormatExporter
         if (opts.Wants("instances") || usedStaticMeshes != null || opts.ExportSceneGlb)
         {
             bool writeInstFile = opts.Wants("instances");
+            Program.Progress("Exporting instances");
             exportedInstances = ExportInstances(
                 Path.Combine(inDir, "instances.bin"),
                 materialOverrides,
@@ -175,6 +177,7 @@ public static class OpenFormatExporter
         // 2. Landscape (16-bit PNG heightmap, RGB normal PNG, 8-bit hole & biome weight PNGs, 3D terrain mesh)
         if (opts.Wants("landscape"))
         {
+            Program.Progress("Exporting terrain");
             ExportLandscape(inDir, outDir, manifest, meshIsObj, opts);
         }
 
@@ -182,6 +185,7 @@ public static class OpenFormatExporter
         var referencedMatIds = new ConcurrentDictionary<uint, byte>();
         if (opts.Wants("meshes"))
         {
+            Program.Progress("Exporting meshes");
             ExportMeshDirectory(
                 inDir,
                 Path.Combine(inDir, "meshes"),
@@ -198,6 +202,7 @@ public static class OpenFormatExporter
 
         if (opts.Wants("splines"))
         {
+            Program.Progress("Exporting splines");
             ExportMeshDirectory(
                 inDir,
                 Path.Combine(inDir, "splines"),
@@ -231,18 +236,21 @@ public static class OpenFormatExporter
         // 4. Textures (.tex -> standard lossless RGBA8 .png + textures.json)
         if (opts.Wants("textures"))
         {
+            Program.Progress("Exporting textures");
             ExportTextures(inDir, outDir, manifest.TextureCount, usedTextures, texNameMap);
         }
 
         // 5. Grass field (grass_field.bin -> grass_field.json + stitched per-type 8-bit PNG density maps)
         if (opts.Wants("grass") && File.Exists(Path.Combine(inDir, "grass_field.bin")))
         {
+            Program.Progress("Exporting grass");
             ExportGrassField(inDir, outDir, manifest, opts);
         }
 
         // 6. Optional assembled 3D glTF 2.0 scene (.glb) containing terrain + placed instanced meshes + textures
         if (opts.ExportSceneGlb)
         {
+            Program.Progress("Assembling scene");
             ExportAssembledSceneGlb(
                 inDir,
                 Path.Combine(outDir, "scene.glb"),
@@ -254,6 +262,7 @@ public static class OpenFormatExporter
         }
 
         // Write open-export summary metadata
+        Program.Progress("Saving export summary", step: 3);
         var openSummary = new
         {
             Format = "isle-scene-open-v1",
@@ -300,6 +309,7 @@ public static class OpenFormatExporter
         bool instIsJsonl = opts.InstanceFormat.Equals("jsonl", StringComparison.OrdinalIgnoreCase);
         bool bakeScene = opts.ExportBakedScene || opts.BoundsXyCm != null;
 
+        Program.Progress("Loading collision meshes", step: 1);
         Console.WriteLine($"[CollisionOpenExport] Loading {meshesBinPath}...");
         var colMeshes = ReadCollisionMeshes(meshesBinPath);
         Console.WriteLine($"[CollisionOpenExport] Loaded {colMeshes.Count:N0} collision meshes.");
@@ -325,7 +335,8 @@ public static class OpenFormatExporter
             int read;
             while ((read = fs.Read(buf, 0, buf.Length)) > 0)
             {
-                int count = read / 64;
+                Program.Progress("Exporting instances", (int)(rawIdx / 4096), (int)((fs.Length + buf.Length - 1) / buf.Length));
+            int count = read / 64;
                 var span = MemoryMarshal.Cast<byte, CollisionInstanceBin>(buf.AsSpan(0, count * 64));
                 for (int i = 0; i < count; i++, rawIdx++)
                 {
@@ -389,6 +400,7 @@ public static class OpenFormatExporter
         }
         Console.WriteLine($"[CollisionOpenExport] Wrote {instOutPath} ({usedMeshes.Count:N0} referenced meshes).");
 
+        Program.Progress("Exporting collision meshes");
         // Export individual collision meshes + meshes.json catalog
         var meshCatalog = new List<object>(colMeshes.Count);
         var meshOutDir = Path.Combine(outDir, "meshes");
@@ -398,6 +410,7 @@ public static class OpenFormatExporter
         int exportedMeshCount = 0;
         for (int id = 0; id < colMeshes.Count; id++)
         {
+            Program.Progress("Exporting collision meshes", id, colMeshes.Count);
             var cm = colMeshes[id];
             bool include = opts.BoundsXyCm == null || usedMeshes.Contains((uint)id);
             if (!include) continue;
@@ -433,6 +446,7 @@ public static class OpenFormatExporter
                 bbox_max = new[] { MathF.Max(b0.X, b1.X), MathF.Max(b0.Y, b1.Y), MathF.Max(b0.Z, b1.Z) },
             });
         }
+        Program.Progress("Saving collision catalog", step: 3);
         File.WriteAllText(Path.Combine(outDir, "meshes.json"), JsonSerializer.Serialize(meshCatalog, PrettyJson));
         if (opts.ExportIndividualMeshes)
             Console.WriteLine($"[CollisionOpenExport] Exported {exportedMeshCount:N0} individual collision .{meshExt} files.");
@@ -441,6 +455,7 @@ public static class OpenFormatExporter
         if (bakeScene && keptInstances.Count > 0)
         {
             var sceneOutPath = Path.Combine(outDir, $"collision_scene.{meshExt}");
+            Program.Progress("Assembling collision geometry", step: 3);
             ExportBakedCollisionScene(sceneOutPath, colMeshes, keptInstances, meshIsObj, opts.Coords);
         }
 
@@ -746,6 +761,7 @@ public static class OpenFormatExporter
             catalog.Add((id, $"textures/{relName}", tex.Width, tex.Height, tex.IsSrgb, uePath));
 
             int c = Interlocked.Increment(ref done);
+            Program.Progress("Exporting textures", c, ids.Count);
             if (c % 250 == 0 || c == ids.Count)
                 Console.WriteLine($"  [Textures] {c:N0}/{ids.Count:N0} PNGs encoded...");
         });
@@ -828,6 +844,7 @@ public static class OpenFormatExporter
                 uePath));
 
             int c = Interlocked.Increment(ref done);
+            Program.Progress(prefix == "s_" ? "Exporting splines" : "Exporting meshes", c, ids.Count);
             if (c % 500 == 0 || c == ids.Count)
                 Console.WriteLine($"  [{subDirName}] {c:N0}/{ids.Count:N0} .{ext} exported...");
         });
@@ -888,6 +905,7 @@ public static class OpenFormatExporter
 
             while ((read = fs.Read(buf, 0, buf.Length)) > 0)
             {
+                Program.Progress("Exporting instances", (int)(rawIdx / 4096), (int)((fs.Length + buf.Length - 1) / buf.Length));
                 int count = read / 60;
                 var span = MemoryMarshal.Cast<byte, InstanceRecordBin>(buf.AsSpan(0, count * 60));
                 for (int i = 0; i < count; i++, rawIdx++)
@@ -1255,6 +1273,7 @@ public static class OpenFormatExporter
         int placed = 0;
         for (int i = 0; i < instances.Count; i++)
         {
+            Program.Progress("Assembling scene", i, instances.Count);
             var rec = instances[i];
             bool isSpline = (rec.MeshId & SceneConstants.SplineMeshBit) != 0;
             uint rawId = rec.MeshId & ~SceneConstants.SplineMeshBit;

@@ -14,6 +14,16 @@ internal static class Program
     private const string DefaultMapPath = "TheIsle/Content/TheIsle/Maps/Game/Gateway/Gateway.umap";
     private const string DefaultOutDir = "extracted/gateway";
 
+    private static readonly bool ReportProgress =
+        Environment.GetEnvironmentVariable("ISLE_STUDIO_PROGRESS") == "1";
+
+    internal static void Progress(string name, int completed = 0, int total = 0, int step = 2)
+    {
+        if (!ReportProgress || (total > 0 && completed != total &&
+            completed % Math.Max(1, total / 200) != 0)) return;
+        Console.WriteLine("@@ISLE_PROGRESS@@ " + JsonSerializer.Serialize(new { name, completed, total, step }));
+    }
+
     public static int Main(string[] args)
     {
         Log.Logger = new LoggerConfiguration()
@@ -47,8 +57,30 @@ internal static class Program
         var maxCells = int.TryParse(GetArg(args, "--max-cells"), out var mc) ? mc : -1;
         var includeGrass = !HasFlag(args, "--no-grass");
 
-        var cfg = LoadConfig(configPath);
+        ExtractorConfig cfg;
+        try
+        {
+            cfg = LoadConfig(configPath);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or ArgumentException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            // Avoid dumping the setup file, paths or a runtime stack trace into Studio.
+            var reason = error switch
+            {
+                FileNotFoundException f when f.FileName == Path.GetFullPath(NormalizeUserPath(configPath))
+                    => "Setup file missing. Choose your keys_and_mappings.json in Game setup.",
+                FileNotFoundException => "Mappings file missing. Check the .usmap location in Game setup.",
+                DirectoryNotFoundException => "Game files missing. Check the game directory in Game setup.",
+                IOException or UnauthorizedAccessException => "Cannot read Game setup. Check file access.",
+                _ => "Invalid Game setup. Check gameDir, aesKey.hex and usmap.file."
+            };
+            Console.Error.WriteLine(reason);
+            return 2;
+        }
+        Progress("Opening game files", step: 1);
         using var provider = CreateProvider(cfg);
+        Progress("Loading map", step: 1);
         Console.WriteLine($"[Provider] Mounted {provider.Files.Count:N0} files from UE 5.6 paks.");
 
         int rc = mode switch
@@ -191,9 +223,14 @@ internal static class Program
         var configDir = Path.GetDirectoryName(fullConfigPath)!;
         using var doc = JsonDocument.Parse(File.ReadAllText(fullConfigPath));
         var root = doc.RootElement;
-        var gameDir = NormalizeUserPath(root.GetProperty("gameDir").GetString()!);
-        var aesHex = root.GetProperty("aesKey").GetProperty("hex").GetString()!.Trim();
-        var usmapFile = NormalizeUserPath(root.GetProperty("usmap").GetProperty("file").GetString()!);
+        static string RequiredString(JsonElement obj, string key)
+        {
+            var value = obj.GetProperty(key).GetString();
+            return string.IsNullOrWhiteSpace(value) ? throw new JsonException() : value.Trim();
+        }
+        var gameDir = NormalizeUserPath(RequiredString(root, "gameDir"));
+        var aesHex = RequiredString(root.GetProperty("aesKey"), "hex");
+        var usmapFile = NormalizeUserPath(RequiredString(root.GetProperty("usmap"), "file"));
         var usmapPath = Path.GetFullPath(Path.Combine(configDir, usmapFile));
         if (!File.Exists(usmapPath))
             throw new FileNotFoundException($"UE mappings (.usmap) file not found: {usmapPath}", usmapPath);

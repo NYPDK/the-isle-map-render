@@ -1,11 +1,17 @@
 #![allow(dead_code)]
 
+#[path = "../../shared/appearance.rs"]
+pub mod appearance;
+mod styles;
 pub mod discovery;
 pub mod encode;
 pub mod file_browser;
+mod lighting_preview;
 pub mod live_spectacle;
 pub mod map_source;
 pub mod nav_overlay;
+mod portable;
+mod progress;
 pub mod pyramid_builder;
 pub mod render_runner;
 pub mod studio_ui;
@@ -27,7 +33,7 @@ use nav_overlay::{NavOverlayState, RoutePickSlot, area_label};
 use pyramid_builder::{
     PyramidBuildConfig, PyramidProgress, build_pyramid_and_overview, max_zoom_for_grid,
 };
-use render_runner::{GpuDeviceInfo, RenderConfig, RenderMsg, RenderRunner};
+use render_runner::{GpuDeviceInfo, RenderConfig, RenderMsg, RenderProduct, RenderRunner};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,6 +59,9 @@ const MAX_DRAW_SLOTS: usize = 512;
     about = "The Isle Map Studio: Native GPU Tile Viewer, Live Vulkan RT Renderer, Extractor, and NavMesh Studio"
 )]
 pub struct Cli {
+    /// Check the bundled executables and runtime without launching a render
+    #[arg(long)]
+    pub check_package: bool,
     /// Path to pyramid directory, flat tile directory, or PNG/JXL map image (auto-detects if omitted)
     pub path: Option<PathBuf>,
 
@@ -61,7 +70,7 @@ pub struct Cli {
     pub cache_mb: u64,
 
     /// Background JXL/PNG decode worker threads
-    #[arg(long, default_value_t = 6)]
+    #[arg(long, default_value_t = 2)]
     pub decode_threads: usize,
 
     /// Optional path to navmesh.bin (auto-detected if omitted)
@@ -111,6 +120,18 @@ impl Camera {
             vel_y: 0.0,
             fly_target: None,
         }
+    }
+
+    fn fit_workspace(source: &MapSource, width: u32, height: u32, left: f32, top: f32, scale: f64) -> Self {
+        let left = (left as f64 * scale).min(width as f64 * 0.5);
+        let top = top as f64 * scale;
+        let mut cam = Self::fit_full(
+            source.total_width, source.total_height,
+            width.saturating_sub(left as u32), height.saturating_sub(top as u32),
+        );
+        cam.cx -= left * 0.5 / cam.zoom;
+        cam.cy -= top * 0.5 / cam.zoom;
+        cam
     }
 
     pub fn min_zoom(&self, total_w: u32, total_h: u32, win_w: u32, win_h: u32) -> f64 {
@@ -269,6 +290,7 @@ struct GpuState {
     egui_renderer: egui_wgpu::Renderer,
     minimap_tex: Option<egui::TextureHandle>,
     backdrop_gpu: Option<tile_cache::GpuTile>,
+    overview_rx: Option<Receiver<Vec<u8>>>,
 
     cache: TileCache,
 }
@@ -308,6 +330,7 @@ struct StudioApp {
 
     // Native Vulkan RT Render + Live Tile Spectacle + Pyramid Builder
     render_cfg: RenderConfig,
+    lighting: lighting_preview::LightingPreview,
     render_runner: RenderRunner,
     gpu_devices: Vec<GpuDeviceInfo>,
     gpu_probe_error: Option<String>,
@@ -324,6 +347,8 @@ struct StudioApp {
     status_toast: Option<(String, Instant)>,
 
     last_frame: Instant,
+    animate_frame: bool,
+    ui_repaint: Option<Instant>,
     fps_smooth: f32,
     last_target_z: u32,
 }
@@ -352,7 +377,7 @@ impl StudioApp {
         let render_cfg = RenderConfig::new(&tools.repo_root, tools.renderer_bin.clone());
         let extractor_cfg = ExtractorUiConfig::new(&tools);
         let nav_studio_cfg = NavStudioConfig::new(&tools.repo_root);
-        let map_path_input = source.root.to_string_lossy().to_string();
+        let map_path_input = source.single_file.as_ref().unwrap_or(&source.root).to_string_lossy().to_string();
         let file_browser = FileBrowserModal::new(tools.repo_root.clone());
 
         Self {
@@ -383,6 +408,7 @@ impl StudioApp {
             nav: NavOverlayState::new(resolved_nav),
             file_browser,
             render_cfg,
+            lighting: Default::default(),
             render_runner: RenderRunner::new(),
             gpu_devices: Vec::new(),
             gpu_probe_error: None,
@@ -395,6 +421,8 @@ impl StudioApp {
             pending_snapshot: false,
             status_toast: None,
             last_frame: now,
+            animate_frame: false,
+            ui_repaint: None,
             fps_smooth: 60.0,
             last_target_z: 0,
         }
@@ -485,14 +513,9 @@ impl StudioApp {
         );
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
-        let minimap_tex = load_overview_texture(&self.source, &egui_ctx, "minimap_overview", 384);
-        let backdrop_gpu = load_backdrop_gpu(&self.source, &cache, &device, &queue, 1024);
-
-        self.cam = Camera::fit_full(
-            self.source.total_width,
-            self.source.total_height,
-            config.width,
-            config.height,
+        self.cam = Camera::fit_workspace(
+            &self.source, config.width, config.height, self.inspector_width,
+            TOP_BAR_HEIGHT, window.scale_factor(),
         );
 
         // Kick off non-blocking GPU device probe if isle-map-render binary is available
@@ -514,8 +537,9 @@ impl StudioApp {
             egui_ctx,
             egui_state,
             egui_renderer,
-            minimap_tex,
-            backdrop_gpu,
+            minimap_tex: None,
+            backdrop_gpu: None,
+            overview_rx: load_map_overview(&self.source),
             cache,
         });
         Ok(())
@@ -523,24 +547,15 @@ impl StudioApp {
 
     fn switch_map_source(&mut self, new_source: MapSource, refit_camera: bool) {
         self.source = new_source;
-        self.map_path_input = self.source.root.to_string_lossy().to_string();
+        self.map_path_input = self.source.single_file.as_ref().unwrap_or(&self.source.root).to_string_lossy().to_string();
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.cache.set_source(self.source.clone());
             // When entering a live blueprint session, keep the clean pre-existing minimap and
             // dimmed full-island backdrop instead of reading possibly stale/mismatched files from out_dir!
             if !self.source.is_live_blueprint {
-                if let Some(mm) =
-                    load_overview_texture(&self.source, &gpu.egui_ctx, "minimap_overview", 384)
-                {
-                    gpu.minimap_tex = Some(mm);
-                }
-                if let Some(bd) =
-                    load_backdrop_gpu(&self.source, &gpu.cache, &gpu.device, &gpu.queue, 1024)
-                {
-                    if let Some(old) = gpu.backdrop_gpu.replace(bd) {
-                        old.texture.destroy();
-                    }
-                }
+                gpu.minimap_tex = None;
+                gpu.backdrop_gpu = None;
+                gpu.overview_rx = load_map_overview(&self.source);
             }
             gpu.window.set_title(&format!(
                 "The Isle Map Studio - {} ({:.2} cm/px, {}x{})",
@@ -550,17 +565,19 @@ impl StudioApp {
                 self.source.total_height
             ));
             if refit_camera {
-                self.cam = Camera::fit_full(
-                    self.source.total_width,
-                    self.source.total_height,
-                    gpu.config.width,
-                    gpu.config.height,
+                self.cam = Camera::fit_workspace(
+                    &self.source, gpu.config.width, gpu.config.height,
+                    if self.show_hud && self.inspector_open { self.inspector_width } else { 0. },
+                    if self.show_hud { TOP_BAR_HEIGHT } else { 0. },
+                    gpu.window.scale_factor(),
                 );
             }
         }
     }
 
     fn start_rt_render(&mut self) {
+        self.render_cfg.live_preview = false;
+        self.lighting.reset();
         let (wmin, wmax, map_name) = read_scene_world_bounds(&self.render_cfg.scene_dir)
             .unwrap_or(([-609_600.0, -609_600.0], [609_600.0, 609_600.0], "Gateway".to_string()));
         let clean_name = map_name
@@ -593,6 +610,9 @@ impl StudioApp {
         };
 
         if let Err(e) = self.render_runner.start_render(&self.render_cfg) {
+            self.spectacle.begin_image("Could not start render");
+            self.spectacle.active = false;
+            self.spectacle.finished_at = Some(Instant::now());
             self.set_toast(format!("Render failed to start: {e}"));
             self.spectacle.push_log(format!("[ERROR] {e:#}"));
             self.spectacle.last_error = Some(format!("{e}"));
@@ -603,7 +623,7 @@ impl StudioApp {
         // Attach the GPU canvas live to the render output directory!
         let live_src = MapSource::blueprint_live(
             self.render_cfg.out_dir.clone(),
-            format!("{clean_name} (Live RT)"),
+            format!("{clean_name} (live)"),
             grid,
             tile_size,
             self.render_cfg.output_format.ext(),
@@ -633,23 +653,26 @@ impl StudioApp {
                 gpu.config.height,
             );
         }
-        self.set_toast("Live Vulkan RT tile render started!");
+        self.set_toast("Rendering map tiles");
     }
 
-    fn start_preview_render(&mut self, dim: u32) {
-        if let Err(e) = self.render_runner.start_preview(&self.render_cfg, dim) {
-            self.set_toast(format!("Preview failed to start: {e}"));
+    fn start_image(&mut self) {
+        self.render_cfg.live_preview = false;
+        self.lighting.reset();
+        let title = if self.render_cfg.product == RenderProduct::Depth {
+            "Exporting depth map"
+        } else {
+            "Rendering 4K image"
+        };
+        self.spectacle.begin_image(title);
+        if let Err(e) = self.render_runner.start_image(&self.render_cfg) {
+            self.spectacle.active = false;
+            self.spectacle.finished_at = Some(Instant::now());
+            self.spectacle.phase = "Could not start render".into();
+            self.spectacle.last_error = Some(e.to_string());
             self.spectacle.push_log(format!("[ERROR] {e:#}"));
-            self.spectacle.visible_pill = true;
-            return;
+            self.set_toast(e.to_string());
         }
-        self.spectacle.visible_pill = true;
-        self.spectacle.active = true;
-        self.spectacle.phase = format!("Rendering {dim}x{dim} Preview...");
-        self.spectacle.push_log(format!(
-            "[RT] Rendering {dim}x{dim} whole-map preview PNG..."
-        ));
-        self.set_toast(format!("Rendering {dim}x{dim} preview PNG..."));
     }
 
     fn start_pyramid_build(&mut self, out_dir: PathBuf) {
@@ -659,6 +682,13 @@ impl StudioApp {
         let (tx, rx) = unbounded::<PyramidProgress>();
         self.pyramid_rx = Some(rx);
         self.spectacle.pyramid_busy = true;
+        self.spectacle.pyramid_progress = None;
+        self.spectacle.started_at = Some(Instant::now());
+        self.spectacle.finished_at = None;
+        self.spectacle.last_error = None;
+        self.spectacle.succeeded = false;
+        self.spectacle.total_count = 0;
+        self.spectacle.stage_counts = Some((0, 0));
         self.spectacle.visible_pill = true;
         self.spectacle.push_log(format!(
             "[Pyramid] Building mip levels & overview.png in {}...",
@@ -684,7 +714,10 @@ impl StudioApp {
         std::thread::Builder::new()
             .name("pyramid-builder".into())
             .spawn(move || {
-                if let Err(e) = build_pyramid_and_overview(&cfg, Some(&tx)) {
+                let result = rayon::ThreadPoolBuilder::new().num_threads(2).build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|pool| pool.install(|| build_pyramid_and_overview(&cfg, Some(&tx))));
+                if let Err(e) = result {
                     let _ = tx.send(PyramidProgress {
                         stage: format!("Pyramid build error: {e}"),
                         current_zoom: 0,
@@ -714,7 +747,6 @@ impl StudioApp {
                         self.spectacle.active_gpu = format!("{} ({})", rec.name, rec.backend);
                     }
                     self.gpu_devices = devs;
-                    self.set_toast(format!("Detected {} GPU adapter(s)", self.gpu_devices.len()));
                 }
                 Err(e) => {
                     self.gpu_probe_error = Some(e);
@@ -725,51 +757,19 @@ impl StudioApp {
         // 2. Poll live Vulkan RT renderer events & preview completions
         let msgs = self.render_runner.drain_messages();
         let mut reload_completed_pyramid = false;
-        let mut open_preview_path: Option<PathBuf> = None;
+        let mut open_image_path: Option<PathBuf> = None;
         for msg in msgs {
             changed = true;
             match msg {
                 RenderMsg::Event(ev) => {
                     let act = self.spectacle.apply_event(&ev, now);
                     match act {
-                        LiveSpectacleAction::ReloadTile {
-                            z,
-                            tx,
-                            ty,
-                            path,
-                            follow_tile,
-                        } => {
-                            if let Some(gpu) = self.gpu.as_mut() {
-                                gpu.cache.invalidate_and_reload(
-                                    TileKey { z, x: tx, y: ty },
-                                    Some(path),
-                                );
-                                if follow_tile {
-                                    self.cam.fly_to_tile_region(
-                                        tx,
-                                        ty,
-                                        tx,
-                                        ty,
-                                        self.spectacle.grid,
-                                        &self.source,
-                                        gpu.config.width,
-                                        gpu.config.height,
-                                    );
-                                }
-                            }
-                        }
-                        LiveSpectacleAction::FlyToTile { tx, ty, .. } => {
-                            if let Some(gpu) = self.gpu.as_ref() {
-                                self.cam.fly_to_tile_region(
-                                    tx,
-                                    ty,
-                                    tx,
-                                    ty,
-                                    self.spectacle.grid,
-                                    &self.source,
-                                    gpu.config.width,
-                                    gpu.config.height,
-                                );
+                        LiveSpectacleAction::ReloadTile { z, tx, ty, .. } => {
+                            if let Some(gpu) = self.gpu.as_mut()
+                                && self.source.is_live_blueprint
+                                && self.source.root == self.spectacle.out_dir
+                            {
+                                gpu.cache.invalidate(TileKey { z, x: tx, y: ty });
                             }
                         }
                         LiveSpectacleAction::RenderFinished { .. } => {}
@@ -779,29 +779,35 @@ impl StudioApp {
                 RenderMsg::LogLine(line) => {
                     self.spectacle.push_log(line);
                 }
-                RenderMsg::PreviewReady(path) => {
-                    open_preview_path = Some(path);
-                }
                 RenderMsg::ProcessExited {
+                    image_path,
                     success,
                     code,
                     cancelled,
                 } => {
                     self.spectacle.mark_exited(success, cancelled, code, now);
-                    if success && !cancelled && open_preview_path.is_none() {
-                        reload_completed_pyramid = true;
+                    if success && !cancelled {
+                        reload_completed_pyramid = image_path.is_none();
+                        open_image_path = image_path;
                     }
                 }
             }
         }
-        if let Some(prev_path) = open_preview_path {
-            self.spectacle.push_log(format!(
-                "[RT] Preview written: {}",
-                prev_path.display()
-            ));
-            if let Ok(opened) = MapSource::open(&prev_path) {
-                self.switch_map_source(opened, true);
-                self.set_toast(format!("Loaded preview {}", prev_path.display()));
+        if let Some(path) = open_image_path {
+            self.discovered_maps = scan_map_sources(&self.tools.repo_root);
+            match MapSource::open(&path) {
+                Ok(opened) => {
+                    self.spectacle.phase = format!("Saved {}", opened.map_name);
+                    self.spectacle.push_log(format!("Saved {}", path.display()));
+                    self.switch_map_source(opened, true);
+                }
+                Err(e) => {
+                    self.spectacle.succeeded = false;
+                    self.spectacle.phase = "Could not open image".into();
+                    self.spectacle.last_error = Some(e.to_string());
+                    self.spectacle.push_log(format!("[ERROR] {e:#}"));
+                    self.set_toast(format!("Could not open image: {e}"));
+                }
             }
         } else if reload_completed_pyramid {
             if self.render_cfg.auto_build_pyramid {
@@ -810,7 +816,7 @@ impl StudioApp {
                 }
             }
             self.discovered_maps = scan_map_sources(&self.tools.repo_root);
-            self.set_toast("Vulkan RT render finished!");
+            self.set_toast("Map tiles ready");
         }
 
         // 3. Poll native Rust pyramid builder
@@ -828,6 +834,10 @@ impl StudioApp {
         if let Some(p) = pyr_finished {
             self.pyramid_rx = None;
             self.spectacle.pyramid_busy = false;
+            self.spectacle.finished_at = Some(now);
+            self.spectacle.succeeded = p.error.is_none();
+            self.spectacle.phase = p.error.clone().unwrap_or_else(|| p.stage.clone());
+            self.spectacle.last_error.clone_from(&p.error);
             if let Some(err) = &p.error {
                 self.spectacle.push_log(format!("[Pyramid ERROR] {err}"));
                 self.set_toast(format!("Pyramid error: {err}"));
@@ -843,8 +853,20 @@ impl StudioApp {
         }
 
         // 4. Poll Extractor & NavMesh Studio runners
+        let was_extracting = self.extractor_runner.running;
         if self.extractor_runner.poll() {
             changed = true;
+            if was_extracting && !self.extractor_runner.running {
+                self.discovered_scenes = scan_scene_dirs(&self.tools.repo_root);
+                let output = self.tools.repo_root.join(&self.extractor_cfg.out_dir);
+                if self.extractor_cfg.command == tools_runner::ExtractorCommand::Extract
+                    && self.extractor_runner.completed
+                    && discovery::is_render_scene(&output)
+                {
+                    self.render_cfg.scene_dir = output;
+                    self.render_cfg.sync_default_out_dir(&self.tools.repo_root);
+                }
+            }
         }
         let (nav_studio_changed, built_nav_path) = self.nav_studio_runner.poll();
         if nav_studio_changed {
@@ -887,8 +909,9 @@ impl StudioApp {
             }
             BrowseTarget::DotnetExe => self.extractor_cfg.dotnet_path = path,
             BrowseTarget::ExtractorConfig => self.extractor_cfg.config_path = path,
-            BrowseTarget::ExtractorInputDir => self.extractor_cfg.input_dir = path,
-            BrowseTarget::ExtractorOutDir => self.extractor_cfg.out_dir = path,
+            BrowseTarget::ExtractorInputDir | BrowseTarget::CollisionInput => self.extractor_cfg.input_dir = path,
+            BrowseTarget::ExtractorOutDir | BrowseTarget::CollisionOutDir | BrowseTarget::OpenSceneOutDir
+            | BrowseTarget::OpenCollisionOutDir | BrowseTarget::GrassScene => self.extractor_cfg.out_dir = path,
             BrowseTarget::NavSceneDir => self.nav_studio_cfg.scene_dir = path,
             BrowseTarget::NavCollisionDir => self.nav_studio_cfg.collision_dir = path,
             BrowseTarget::NavBuildOutDir => self.nav_studio_cfg.build_out_dir = path,
@@ -916,18 +939,23 @@ impl StudioApp {
         let jobs_changed = self.poll_background_jobs(now);
         self.spectacle.prune_arrivals(now);
 
-        let Some((win_w, win_h)) = self.gpu.as_ref().map(|g| (g.config.width, g.config.height)) else {
-            return;
-        };
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let (win_w, win_h) = (gpu.config.width, gpu.config.height);
+        let scale_factor = gpu.window.scale_factor() as f32;
+        let inset = if self.show_hud && self.inspector_open { self.inspector_width } else { 0. };
+        let top = if self.show_hud { TOP_BAR_HEIGHT } else { 0. };
+        let left_px = (inset * scale_factor) as f64;
+        let top_px = (top * scale_factor) as f64;
+        if !self.dragging {
+            self.spectacle.update_follow_camera(
+                &mut self.cam, &self.source, [win_w, win_h], [left_px, top_px],
+            );
+        }
 
         // Keyboard WASD / Arrow smooth pan & +/- zoom (disabled while typing inside egui inputs)
-        let egui_typing = self
-            .gpu
-            .as_ref()
-            .map(|g| g.egui_ctx.wants_keyboard_input())
-            .unwrap_or(false);
+        let egui_typing = gpu.egui_ctx.wants_keyboard_input();
         let mut kb_moved = false;
-        if !egui_typing {
+        if !egui_typing && !self.file_browser.open {
             let pan_speed = (900.0 / self.cam.zoom) * dt;
             if self.keys_held.contains(&KeyCode::KeyW) || self.keys_held.contains(&KeyCode::ArrowUp)
             {
@@ -1014,7 +1042,28 @@ impl StudioApp {
         }
 
         gpu.cache.begin_frame();
-        let any_uploaded = gpu.cache.pump_uploads(&gpu.device, &gpu.queue, 6);
+        let upload_limit = if self.render_runner.running { 1 } else { 2 };
+        let any_uploaded = gpu.cache.pump_uploads(&gpu.device, &gpu.queue, upload_limit);
+        let mut overview = gpu.cache.take_image_overview();
+        if let Some(rx) = &gpu.overview_rx {
+            match rx.try_recv() {
+                Ok(rgba) => {
+                    gpu.overview_rx = None;
+                    overview = Some((768, 768, rgba));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => gpu.overview_rx = None,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((w, h, rgba)) = overview {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            gpu.minimap_tex = Some(gpu.egui_ctx.load_texture(
+                "minimap_overview", img, egui::TextureOptions::LINEAR,
+            ));
+            gpu.backdrop_gpu = Some(gpu.cache.create_standalone_tile(
+                &gpu.device, &gpu.queue, w, h, &rgba,
+            ));
+        }
 
         let (draw_cmds, any_fading) = collect_tile_draw_cmds(
             &self.source,
@@ -1028,7 +1077,14 @@ impl StudioApp {
         );
 
         let show_backdrop = self.source.is_live_blueprint && gpu.backdrop_gpu.is_some();
-        let slot_base = if show_backdrop { 1usize } else { 0usize };
+        let overview_slot = usize::from(show_backdrop);
+        let show_overview = self.source.is_live_blueprint && gpu.cache.live_overview.is_some();
+        let slot_base = overview_slot + usize::from(show_overview);
+        if show_overview {
+            let uni = compute_full_map_uniform(&self.source, &self.cam, 1.0, win_w as f64, win_h as f64);
+            let offset = overview_slot as u64 * gpu.uni_stride as u64;
+            gpu.queue.write_buffer(&gpu.tile_uni_buf, offset, bytemuck::bytes_of(&uni));
+        }
         if show_backdrop {
             let bd_uni = compute_full_map_uniform(&self.source, &self.cam, 0.24, win_w as f64, win_h as f64);
             gpu.queue
@@ -1063,13 +1119,14 @@ impl StudioApp {
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let (res_tiles, cache_mb_used, inflight) = gpu.cache.stats();
         let screen_cm_per_px = self.source.cm_per_pixel as f64 / self.cam.zoom;
-        let scale_factor = gpu.window.scale_factor() as f32;
-
         let (vis_x0, vis_y0) = self.cam.screen_to_map(0.0, 0.0, win_w as f64, win_h as f64);
         let (vis_x1, vis_y1) =
             self.cam
                 .screen_to_map(win_w as f64, win_h as f64, win_w as f64, win_h as f64);
-        let (vwx0, vwy0) = self.source.map_px_to_world_cm(vis_x0, vis_y0);
+        let (map_left, map_top) = self.cam.screen_to_map(
+            left_px, top_px, win_w as f64, win_h as f64,
+        );
+        let (vwx0, vwy0) = self.source.map_px_to_world_cm(map_left, map_top);
         let (vwx1, vwy1) = self.source.map_px_to_world_cm(vis_x1, vis_y1);
         let current_view_bounds_cm = [vwx0 as f32, vwy0 as f32, vwx1 as f32, vwy1 as f32];
 
@@ -1129,10 +1186,7 @@ impl StudioApp {
 
             // 3. LIVE TILE RENDERING SPECTACLE overlay (scan-line, corner reticles, macro-block, arrival glow, subrange)
             {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Middle,
-                    egui::Id::new("live_spectacle_layer"),
-                ));
+                let painter = ctx.layer_painter(egui::LayerId::background());
                 self.spectacle.draw_canvas_overlay(
                     &painter,
                     &self.source,
@@ -1147,10 +1201,7 @@ impl StudioApp {
 
             // 4. Point-to-point NavMesh route polyline & A/B pins
             if self.nav.has_route_or_pins() {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Middle,
-                    egui::Id::new("route_layer"),
-                ));
+                let painter = ctx.layer_painter(egui::LayerId::background());
                 self.nav.draw_route_overlay(
                     &painter,
                     &self.source,
@@ -1163,10 +1214,7 @@ impl StudioApp {
 
             // 5. Distance ruler overlay
             if let Some((ax, ay)) = self.ruler_a {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Middle,
-                    egui::Id::new("ruler_layer"),
-                ));
+                let painter = ctx.layer_painter(egui::LayerId::background());
                 let b_pt = self.ruler_b.unwrap_or((cur_mx, cur_my));
                 draw_ruler(
                     &painter,
@@ -1181,12 +1229,14 @@ impl StudioApp {
             }
 
             if !self.show_hud {
+                self.lighting.reset();
                 return;
             }
 
             // 6. Top Studio Navigation Bar
             draw_top_bar(
                 ctx,
+                &mut self.active_tab,
                 &self.source,
                 target_z,
                 screen_cm_per_px,
@@ -1198,15 +1248,18 @@ impl StudioApp {
                 &mut self.inspector_open,
                 &mut self.show_hud,
                 &mut self.show_grid,
-                &mut self.ruler_mode,
-                &mut self.ruler_a,
-                &mut self.ruler_b,
                 &mut self.nav,
-                &self.spectacle,
                 &mut ui_actions,
             );
 
-            // 7. Collapsible & Resizable Left Studio Inspector (4 tabs)
+            if self.active_tab != StudioTab::RtRender || !self.inspector_open {
+                self.spectacle.cancel_pick();
+            }
+            if self.active_tab != StudioTab::MapNav && self.inspector_open && self.nav.pick_slot.is_some() {
+                self.nav.pick_slot = None;
+                self.nav.show_route_panel = false;
+            }
+            // 7. Collapsible workspace panel
             if self.inspector_open {
                 let actual_w = draw_left_inspector(
                     ctx,
@@ -1244,7 +1297,31 @@ impl StudioApp {
                 self.nav.draw_panel(ctx, pf, TOP_BAR_HEIGHT + 12.0);
             }
 
-            // 8. Floating Live Render Telemetry Pill & Collapsible Log Drawer
+            if self.active_tab == StudioTab::RtRender && !self.render_runner.running
+                && !self.extractor_runner.running && !self.spectacle.pyramid_busy
+                && !self.nav_studio_runner.busy && !self.spectacle.picking_subrange
+            {
+                let cx = (current_view_bounds_cm[0] + current_view_bounds_cm[2]) * 0.5;
+                let cy = (current_view_bounds_cm[1] + current_view_bounds_cm[3]) * 0.5;
+                let uv = [
+                    (cx - self.source.world_min[0]) / (self.source.world_max[0] - self.source.world_min[0]).max(1.),
+                    (cy - self.source.world_min[1]) / (self.source.world_max[1] - self.source.world_min[1]).max(1.),
+                ];
+                self.lighting.show(ctx, &mut self.render_cfg, uv, sidebar_offset_x);
+            } else {
+                self.lighting.reset();
+            }
+
+            if self.source.is_live_blueprint && gpu.backdrop_gpu.is_none() && !self.lighting.visible()
+                && !self.spectacle.active && self.spectacle.completed_tiles.is_empty()
+                && self.spectacle.skipped_tiles.is_empty() && !self.spectacle.picking_subrange
+                && !self.nav.show_navmesh && !self.nav.has_route_or_pins() && !self.ruler_mode
+                && ctx.available_rect().width() >= 320.
+            {
+                studio_ui::empty_map_prompt(ctx, &mut self.file_browser, &self.tools.repo_root);
+            }
+
+            // 8. Floating render progress and log
             pill_actions = self.spectacle.draw_telemetry_pill(ctx, now, sidebar_offset_x);
             self.spectacle.draw_log_drawer(ctx, sidebar_offset_x);
 
@@ -1252,7 +1329,9 @@ impl StudioApp {
 
             // 9. Bottom-left cursor telemetry pill (cleanly offset past open sidebar & never wraps into a tall narrow box!)
             let screen_w = ctx.screen_rect().width();
-            let coords_max_w = (screen_w - sidebar_offset_x - 244.0).max(200.0);
+            let show_minimap = screen_w - sidebar_offset_x >= 520. && !self.spectacle.show_log_drawer;
+            let reserve = if show_minimap { 245. } else { 48. };
+            let coords_max_w = (screen_w - sidebar_offset_x - reserve).max(120.);
             egui::Area::new(egui::Id::new("coords_hud"))
                 .order(egui::Order::Foreground)
                 .fade_in(false)
@@ -1270,31 +1349,15 @@ impl StudioApp {
                         let nav_suffix = cursor_nav_area
                             .map(|a| format!("  |  Nav: {}", area_label(a)))
                             .unwrap_or_default();
-                        let coords_text = if coords_max_w >= 460.0 {
-                            format!(
-                                "World: ({:+.0}m, {:+.0}m)  |  Grid: ({:.1}, {:.1})  |  Tile z{target_z}: ({t_x},{t_y}){nav_suffix}",
-                                cur_wx_cm * 0.01,
-                                cur_wy_cm * 0.01,
-                                gx,
-                                gy
-                            )
-                        } else {
-                            format!(
-                                "World: ({:+.0}m, {:+.0}m) | z{target_z}: ({t_x},{t_y}){nav_suffix}",
-                                cur_wx_cm * 0.01,
-                                cur_wy_cm * 0.01
-                            )
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(coords_text)
-                                    .small()
-                                    .color(egui::Color32::from_rgb(186, 212, 234)),
-                            )
-                            .truncate(),
-                        );
+                        let coords_text = format!("X  {:+.0} m     Y  {:+.0} m{nav_suffix}",
+                            cur_wx_cm * 0.01, cur_wy_cm * 0.01);
+                        ui.add(egui::Label::new(egui::RichText::new(coords_text)
+                            .small().color(studio_ui::MUTED)).truncate())
+                            .on_hover_text(format!("Grid  {gx:.1}, {gy:.1}   ·   Tile z{target_z}  {t_x}, {t_y}"));
                         if let Some((msg, ts)) = &self.status_toast {
-                            if ts.elapsed().as_secs_f32() < 4.0 {
+                            let lifetime = std::time::Duration::from_secs(4);
+                            if let Some(delay) = lifetime.checked_sub(ts.elapsed()) {
+                                ctx.request_repaint_after(delay);
                                 ui.label(
                                     egui::RichText::new(msg)
                                         .small()
@@ -1306,7 +1369,7 @@ impl StudioApp {
                 });
 
             // 10. Bottom-right Interactive Mini-Map Navigator (with route + live tile radar!)
-            if let Some(mm) = &gpu.minimap_tex {
+            if show_minimap && let Some(mm) = &gpu.minimap_tex {
                 egui::Area::new(egui::Id::new("minimap_hud"))
                     .order(egui::Order::Foreground)
                     .fade_in(false)
@@ -1373,6 +1436,8 @@ impl StudioApp {
             browser_picked = self.file_browser.show(ctx);
         });
 
+        self.ui_repaint = full_output.viewport_output.get(&egui::ViewportId::ROOT)
+            .and_then(|view| now.checked_add(view.repaint_delay));
         gpu.egui_state
             .handle_platform_output(&gpu.window, full_output.platform_output);
         let tris = gpu
@@ -1405,9 +1470,9 @@ impl StudioApp {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.007,
-                            g: 0.022,
-                            b: 0.052,
+                            r: 0.004,
+                            g: 0.009,
+                            b: 0.012,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -1424,6 +1489,12 @@ impl StudioApp {
                     pass.set_bind_group(1, &bd.bind_group, &[]);
                     pass.draw(0..6, 0..1);
                 }
+            }
+            if show_overview && let Some(sheet) = &gpu.cache.live_overview {
+                let offset = overview_slot as u32 * gpu.uni_stride;
+                pass.set_bind_group(0, &gpu.tile_uni_bg, &[offset]);
+                pass.set_bind_group(1, &sheet.bind_group, &[]);
+                pass.draw(0..6, 0..1);
             }
             for (i, cmd) in draw_cmds.iter().take(max_tile_cmds).enumerate() {
                 if let Some(tile) = gpu.cache.get(cmd.key) {
@@ -1516,7 +1587,13 @@ impl StudioApp {
             self.apply_browser_selection(target, path);
         }
         if let Some(lm) = ui_actions.fly_landmark {
-            self.cam.fly_to_landmark(lm, &self.source, win_w, win_h);
+            if lm.name == GATEWAY_LANDMARKS[0].name {
+                self.cam = Camera::fit_workspace(
+                    &self.source, win_w, win_h, sidebar_offset_x, TOP_BAR_HEIGHT, scale_factor as f64,
+                );
+            } else {
+                self.cam.fly_to_landmark(lm, &self.source, win_w, win_h);
+            }
         }
         if let Some((nu, nv)) = want_minimap_jump {
             self.cam.fly_target = None;
@@ -1573,31 +1650,17 @@ impl StudioApp {
         if ui_actions.stop_rt_render || pill_actions.stop_render {
             self.render_runner.stop();
             self.spectacle.mark_exited(false, true, None, Instant::now());
-            self.set_toast("Stopped Vulkan RT render");
+            self.set_toast("Render stopped");
         }
         if pill_actions.dismiss_pill {
             self.spectacle.visible_pill = false;
             self.spectacle.show_log_drawer = false;
         }
-        if pill_actions.fly_to_active {
-            if let Some(cur) = self.spectacle.active_tile.clone() {
-                self.cam.fly_to_tile_region(
-                    cur.tx,
-                    cur.ty,
-                    cur.tx,
-                    cur.ty,
-                    self.spectacle.grid,
-                    &self.source,
-                    win_w,
-                    win_h,
-                );
-            }
-        }
         if ui_actions.build_pyramid {
             self.start_pyramid_build(self.render_cfg.out_dir.clone());
         }
-        if ui_actions.render_preview_png {
-            self.start_preview_render(4096);
+        if ui_actions.render_image {
+            self.start_image();
         }
         if ui_actions.start_extractor {
             if let Err(e) = self.extractor_runner.start(&self.extractor_cfg, &self.tools) {
@@ -1620,25 +1683,8 @@ impl StudioApp {
             }
         }
 
-        // Request next redraw immediately while animating, rendering live, or streaming jobs
-        if let Some(gpu) = self.gpu.as_ref() {
-            if cam_animating
-                || kb_moved
-                || any_uploaded
-                || any_fading
-                || inflight > 0
-                || self.dragging
-                || nav_changed
-                || jobs_changed
-                || self.nav.is_busy()
-                || self.spectacle.is_animating(now)
-                || self.render_runner.probing
-                || self.extractor_runner.running
-                || self.nav_studio_runner.busy
-            {
-                gpu.window.request_redraw();
-            }
-        }
+        self.animate_frame = cam_animating || kb_moved || any_uploaded || any_fading
+            || nav_changed || jobs_changed;
     }
 }
 
@@ -1658,10 +1704,12 @@ impl ApplicationHandler for StudioApp {
         };
 
         let egui_resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-        if egui_resp.repaint {
+        // egui also marks RedrawRequested itself for repaint. Echoing that
+        // event here continuously redraws even when the application is idle.
+        if egui_resp.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             gpu.window.request_redraw();
         }
-        let egui_wants_kb = gpu.egui_ctx.wants_keyboard_input();
+        let egui_wants_kb = self.file_browser.open || gpu.egui_ctx.wants_keyboard_input();
 
         let win_w = gpu.config.width;
         let win_h = gpu.config.height;
@@ -1712,7 +1760,7 @@ impl ApplicationHandler for StudioApp {
                 self.cursor_px = (nx, ny);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if egui_resp.consumed {
+                if self.file_browser.open || egui_resp.consumed {
                     if state == ElementState::Released && button == MouseButton::Left {
                         self.dragging = false;
                         self.spectacle.subrange_drag_a = None;
@@ -1744,6 +1792,9 @@ impl ApplicationHandler for StudioApp {
                                 win_h as f64,
                             );
                             let (wx, wy) = self.source.map_px_to_world_cm(mpt.0, mpt.1);
+                            if self.inspector_open {
+                                self.active_tab = StudioTab::MapNav;
+                            }
                             self.nav.set_point_from_click(wx as f32, wy as f32);
                             self.ruler_mode = false;
                             gpu.window.request_redraw();
@@ -1831,7 +1882,7 @@ impl ApplicationHandler for StudioApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if egui_resp.consumed {
+                if self.file_browser.open || egui_resp.consumed {
                     return;
                 }
                 let lines = match delta {
@@ -1869,12 +1920,8 @@ impl ApplicationHandler for StudioApp {
                         || self.keys_held.contains(&KeyCode::ControlRight);
                     match code {
                         KeyCode::Escape => {
-                            if self.file_browser.open {
-                                self.file_browser.open = false;
-                            } else if self.spectacle.picking_subrange {
-                                self.spectacle.picking_subrange = false;
-                                self.spectacle.subrange_drag_a = None;
-                                self.spectacle.subrange_drag_b = None;
+                            if self.spectacle.picking_subrange {
+                                self.spectacle.cancel_pick();
                             } else if self.nav.pick_slot.is_some() {
                                 self.nav.pick_slot = None;
                             } else if self.ruler_a.is_some() || self.ruler_mode {
@@ -1905,6 +1952,9 @@ impl ApplicationHandler for StudioApp {
                         KeyCode::KeyG => self.show_grid = !self.show_grid,
                         KeyCode::KeyN => self.nav.show_navmesh = !self.nav.show_navmesh,
                         KeyCode::KeyP => {
+                            if self.inspector_open {
+                                self.active_tab = StudioTab::MapNav;
+                            }
                             self.nav.show_route_panel = !self.nav.show_route_panel;
                             if self.nav.show_route_panel && self.nav.start_world.is_none() {
                                 self.nav.pick_slot = Some(RoutePickSlot::Start);
@@ -1914,7 +1964,7 @@ impl ApplicationHandler for StudioApp {
                             }
                         }
                         KeyCode::KeyM => {
-                            if self.ruler_a.is_some() {
+                            if self.ruler_mode || self.ruler_a.is_some() {
                                 self.ruler_a = None;
                                 self.ruler_b = None;
                                 self.ruler_mode = false;
@@ -1924,8 +1974,12 @@ impl ApplicationHandler for StudioApp {
                             }
                         }
                         KeyCode::KeyR | KeyCode::Home => {
-                            self.cam
-                                .fly_to_landmark(&GATEWAY_LANDMARKS[0], &self.source, win_w, win_h);
+                            self.cam = Camera::fit_workspace(
+                                &self.source, win_w, win_h,
+                                if self.show_hud && self.inspector_open { self.inspector_width } else { 0. },
+                                if self.show_hud { TOP_BAR_HEIGHT } else { 0. },
+                                gpu.window.scale_factor(),
+                            );
                         }
                         KeyCode::KeyF | KeyCode::F11 => {
                             let fs = gpu.window.fullscreen();
@@ -1955,20 +2009,29 @@ impl ApplicationHandler for StudioApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = self.gpu.as_ref() {
-            let (_, _, inflight) = gpu.cache.stats();
-            if inflight > 0
-                || self.cam.fly_target.is_some()
-                || !self.keys_held.is_empty()
-                || self.nav.is_busy()
-                || self.spectacle.is_animating(Instant::now())
-                || self.render_runner.probing
-                || self.extractor_runner.running
-                || self.nav_studio_runner.busy
-            {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        let now = Instant::now();
+        let moving = self.dragging || self.cam.fly_target.is_some() || !self.keys_held.is_empty();
+        // The reader and folder walker send results over channels, not window events.
+        // Keep polling until they finish even if the cursor never moves.
+        let polling = self.lighting.pending() || self.file_browser.scanning();
+        let busy = polling || self.animate_frame || moving || gpu.cache.pending() || gpu.overview_rx.is_some()
+            || self.nav.is_busy() || self.spectacle.is_animating(now)
+            || self.render_runner.running || self.render_runner.probing
+            || self.extractor_runner.running || self.nav_studio_runner.busy;
+        // Pointer and keyboard events can still trigger immediate redraws.
+        // Poll background workers at a bounded rate instead of spinning.
+        let interval_ms = if moving || !(self.render_runner.running || polling) { 16 } else { 33 };
+        let next = self.last_frame + std::time::Duration::from_millis(interval_ms);
+        let deadline = if busy { Some(next) } else { self.ui_repaint.map(|t| t.max(next)) };
+        match deadline {
+            Some(when) if when > now => event_loop.set_control_flow(ControlFlow::WaitUntil(when)),
+            Some(_) => {
+                event_loop.set_control_flow(ControlFlow::Wait);
                 gpu.window.request_redraw();
             }
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }
@@ -2136,15 +2199,20 @@ fn load_overview_texture(
     Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR))
 }
 
-fn load_backdrop_gpu(
-    source: &MapSource,
-    cache: &TileCache,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    dst: usize,
-) -> Option<tile_cache::GpuTile> {
-    let thumb = load_overview_rgba(source, dst)?;
-    Some(cache.create_standalone_tile(device, queue, dst as u32, dst as u32, &thumb))
+// Decode the overview once off the event thread. A new source drops the
+// receiver, so an older decode can never replace the current map.
+fn load_map_overview(source: &MapSource) -> Option<Receiver<Vec<u8>>> {
+    if source.layout == MapLayout::SingleImage || source.is_live_blueprint {
+        return None;
+    }
+    let source = source.clone();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::Builder::new().name("map-overview".into()).spawn(move || {
+        if let Some(pixels) = load_overview_rgba(&source, 768) {
+            let _ = tx.send(pixels);
+        }
+    }).ok()?;
+    Some(rx)
 }
 
 fn compute_full_map_uniform(
@@ -2208,17 +2276,11 @@ fn collect_tile_draw_cmds(
         let lty0 = ((vis_y0 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
         let lty1 = ((vis_y1 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
 
+        let visible = (ltx1 - ltx0 + 1) as u64 * (lty1 - lty0 + 1) as u64;
+        cache.set_live_detail(visible, cam.zoom);
         let mut draw_cmds: Vec<DrawCmd> = Vec::new();
-        let mut live_seen: HashSet<(u32, u32)> = HashSet::new();
         let mut any_fading = false;
-        for &(tx, ty) in spectacle
-            .completed_tiles
-            .iter()
-            .chain(spectacle.skipped_tiles.iter())
-        {
-            if !live_seen.insert((tx, ty)) {
-                continue;
-            }
+        for &(tx, ty) in spectacle.completed_tiles.union(&spectacle.skipped_tiles) {
             if tx < ltx0 || tx > ltx1 || ty < lty0 || ty > lty1 {
                 continue;
             }
@@ -2362,7 +2424,7 @@ fn collect_tile_draw_cmds(
     // During live RT renders, also project any freshly rendered leaf tiles immediately onto the
     // canvas even when zoomed out (before upper mip levels z0..z{max-1} have been built)!
     let mut live_leaves: Vec<(TileKey, f32)> = Vec::new();
-    if (spectacle.active || source.is_live_blueprint)
+    if spectacle.active && source.root == spectacle.out_dir
         && source.layout == MapLayout::Pyramid
         && target_z < source.max_zoom
     {
@@ -2372,15 +2434,7 @@ fn collect_tile_draw_cmds(
         let ltx1 = ((vis_x1 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
         let lty0 = ((vis_y0 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
         let lty1 = ((vis_y1 / leaf_span).floor() as isize).clamp(0, source.grid as isize - 1) as u32;
-        let mut live_seen: HashSet<(u32, u32)> = HashSet::new();
-        for &(tx, ty) in spectacle
-            .completed_tiles
-            .iter()
-            .chain(spectacle.skipped_tiles.iter())
-        {
-            if !live_seen.insert((tx, ty)) {
-                continue;
-            }
+        for &(tx, ty) in spectacle.completed_tiles.union(&spectacle.skipped_tiles) {
             if tx < ltx0 || tx > ltx1 || ty < lty0 || ty > lty1 {
                 continue;
             }
@@ -2659,7 +2713,7 @@ pub fn parse_tile_range_str(spec: &str, grid: u32) -> Option<(u32, u32, u32, u32
         let mut parts = p.split(',');
         let x: u32 = parts.next()?.trim().parse().ok()?;
         let y: u32 = parts.next()?.trim().parse().ok()?;
-        if x >= grid || y >= grid {
+        if x >= grid || y >= grid || parts.next().is_some() {
             return None;
         }
         Some((x, y))
@@ -2692,6 +2746,7 @@ pub fn render_smoke_screenshots(
         ..Default::default()
     });
     let adapter = pick_best_adapter(&instance, None)?;
+    println!("[Smoke] Adapter: {}", adapter.get_info().name);
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("smoke_device"),
@@ -2728,8 +2783,10 @@ pub fn render_smoke_screenshots(
 
     let minimap_tex = load_overview_texture(source, &egui_ctx, "minimap_overview", 384);
 
-    // Preload z0 and z1 tiles synchronously for crisp overview & zoomed shots
-    if source.layout == MapLayout::Pyramid {
+    // Preload the image or z0 and z1 tiles for the offscreen screenshots.
+    if let Some(path) = &source.single_file {
+        cache.upload_tile_sync(&device, &queue, TileKey { z: 0, x: 0, y: 0 }, path);
+    } else if source.layout == MapLayout::Pyramid {
         for z in 0..=source.max_zoom.min(1) {
             let g = source.level_grid(z);
             for ty in 0..g {
@@ -2760,10 +2817,12 @@ pub fn render_smoke_screenshots(
     let mut render_cfg = RenderConfig::new(&tools.repo_root, tools.renderer_bin.clone());
     render_cfg.grid = source.grid;
     render_cfg.tile_size = source.tile_size;
-    render_cfg.grid_preset = if source.grid == 75 {
-        render_runner::GridPreset::Ultra75
-    } else {
-        render_runner::GridPreset::Medium16
+    render_cfg.grid_preset = match source.grid {
+        4 => render_runner::GridPreset::FastPreview4,
+        16 => render_runner::GridPreset::Medium16,
+        38 => render_runner::GridPreset::High38,
+        75 => render_runner::GridPreset::Ultra75,
+        _ => render_runner::GridPreset::Custom,
     };
     let gpu_devices = vec![
         GpuDeviceInfo {
@@ -2793,18 +2852,20 @@ pub fn render_smoke_screenshots(
     let discovered_maps = scan_map_sources(&tools.repo_root);
     let discovered_scenes = scan_scene_dirs(&tools.repo_root);
     let discovered_navmeshes = scan_navmesh_files(&tools.repo_root);
-    let mut map_path_input = source.root.to_string_lossy().to_string();
+    let mut map_path_input = source.single_file.as_ref().unwrap_or(&source.root).to_string_lossy().to_string();
 
     let mut saved = Vec::new();
 
     // Helper closure to render one full GPU frame (tiles + Studio egui UI) into a PNG file
     let mut render_shot = |filename: &str,
                            mut active_tab: StudioTab,
+                           product: RenderProduct,
                            cam: &Camera,
                            spectacle: &mut LiveSpectacleState,
                            nav_ref: &mut NavOverlayState,
                            show_grid: bool|
      -> Result<PathBuf> {
+        render_cfg.product = product;
         let now = Instant::now();
         let target_z = compute_target_zoom_for(source, cam.zoom);
 
@@ -2896,10 +2957,7 @@ pub fn render_smoke_screenshots(
                     );
                 }
                 {
-                    let painter = ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Middle,
-                        egui::Id::new("live_spectacle_layer"),
-                    ));
+                    let painter = ctx.layer_painter(egui::LayerId::background());
                     spectacle.draw_canvas_overlay(
                         &painter,
                         source,
@@ -2912,10 +2970,7 @@ pub fn render_smoke_screenshots(
                     );
                 }
                 if nav_ref.has_route_or_pins() {
-                    let painter = ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Middle,
-                        egui::Id::new("route_layer"),
-                    ));
+                    let painter = ctx.layer_painter(egui::LayerId::background());
                     nav_ref.draw_route_overlay(
                         &painter,
                         source,
@@ -2927,6 +2982,7 @@ pub fn render_smoke_screenshots(
                 }
                 draw_top_bar(
                     ctx,
+                    &mut active_tab,
                     source,
                     target_z,
                     screen_cm_per_px,
@@ -2938,11 +2994,7 @@ pub fn render_smoke_screenshots(
                     &mut inspector_open,
                     &mut show_hud,
                     &mut grid_flag,
-                    &mut ruler_mode,
-                    &mut ruler_a,
-                    &mut ruler_b,
                     nav_ref,
-                    spectacle,
                     &mut ui_actions,
                 );
                 let actual_sidebar_w = draw_left_inspector(
@@ -2987,16 +3039,9 @@ pub fn render_smoke_screenshots(
                     .show(ctx, |ui| {
                         pf_coords.show(ui, |ui| {
                             let (cwx, cwy) = source.map_px_to_world_cm(cam.cx, cam.cy);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "World: ({:+.0}m, {:+.0}m)  |  Zoom: z{target_z}/{}  |  Shift+Click=Route  Right-Click=Ruler",
-                                    cwx * 0.01,
-                                    cwy * 0.01,
-                                    source.max_zoom
-                                ))
-                                .small()
-                                .color(egui::Color32::from_rgb(186, 212, 234)),
-                            );
+                            let label = format!("X  {:+.0} m     Y  {:+.0} m", cwx * 0.01, cwy * 0.01);
+                            ui.add(egui::Label::new(egui::RichText::new(label)
+                                .small().color(studio_ui::MUTED)).extend());
                         });
                     });
 
@@ -3074,9 +3119,9 @@ pub fn render_smoke_screenshots(
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.007,
-                            g: 0.022,
-                            b: 0.052,
+                            r: 0.004,
+                            g: 0.009,
+                            b: 0.012,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -3180,6 +3225,7 @@ pub fn render_smoke_screenshots(
     saved.push(render_shot(
         "studio_live_spectacle.png",
         StudioTab::RtRender,
+        RenderProduct::Tiles,
         &cam_dome,
         &mut spec,
         &mut nav,
@@ -3193,11 +3239,11 @@ pub fn render_smoke_screenshots(
     nav.active_route = saved_route;
     nav.start_world = saved_start;
     nav.goal_world = saved_goal;
-    let mut cam_island = Camera::fit_full(source.total_width, source.total_height, win_w, win_h);
-    cam_island.cx -= (INSPECTOR_WIDTH as f64 * 0.42) / cam_island.zoom;
+    let cam_island = Camera::fit_workspace(source, win_w, win_h, INSPECTOR_WIDTH, TOP_BAR_HEIGHT, 1.);
     saved.push(render_shot(
         "studio_map_nav.png",
         StudioTab::MapNav,
+        RenderProduct::Tiles,
         &cam_island,
         &mut idle_spec,
         &mut nav,
@@ -3208,6 +3254,7 @@ pub fn render_smoke_screenshots(
     saved.push(render_shot(
         "studio_extract_tab.png",
         StudioTab::ExtractExport,
+        RenderProduct::Tiles,
         &cam_island,
         &mut idle_spec,
         &mut nav,
@@ -3218,27 +3265,39 @@ pub fn render_smoke_screenshots(
     saved.push(render_shot(
         "studio_navmesh_tab.png",
         StudioTab::NavMeshStudio,
+        RenderProduct::Tiles,
         &cam_island,
         &mut idle_spec,
         &mut nav,
         false,
     )?);
 
+    nav.show_navmesh = false;
+    for (name, product) in [
+        ("studio_render.png", RenderProduct::Image),
+        ("studio_depth.png", RenderProduct::Depth),
+    ] {
+        saved.push(render_shot(
+            name, StudioTab::RtRender, product, &cam_island, &mut idle_spec, &mut nav, false,
+        )?);
+    }
     Ok(saved)
 }
 
 pub fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    if cli.check_package { return portable::check(); }
+    portable::prepare()?;
     let tools = DiscoveredTools::discover();
 
     let source = if let Some(ref p) = cli.path {
         MapSource::open(p)
             .with_context(|| format!("Failed to open map source at {}", p.display()))?
     } else {
-        let default_candidates = [
-            tools.repo_root.join("output").join("gateway_z7"),
-            PathBuf::from("output").join("gateway_z7"),
-        ];
+        let mut default_candidates = vec![tools.repo_root.join("output/gateway_z7")];
+        if portable::data_root().is_none() {
+            default_candidates.push(PathBuf::from("output/gateway_z7"));
+        }
         default_candidates
             .into_iter()
             .find_map(|p| MapSource::open(&p).ok())
@@ -3251,6 +3310,7 @@ pub fn run_cli() -> Result<()> {
     };
 
     let initial_tab = match cli.tab.as_deref() {
+        Some("map") => StudioTab::MapNav,
         Some("render") | Some("rt") => StudioTab::RtRender,
         Some("extract") => StudioTab::ExtractExport,
         Some("navmesh") => StudioTab::NavMeshStudio,
@@ -3373,7 +3433,7 @@ mod tests {
             })
         );
 
-        let done_line = r#"@@ISLE_EVENT@@ {"event":"tile_done","tx":10,"ty":13,"zoom":7,"path":"tiles/z7/013/010.jxl","secs":0.42,"bytes":451234}"#;
+        let done_line = r#"@@ISLE_EVENT@@ {"event":"tile_done","tx":10,"ty":13,"zoom":7,"path":"tiles/z7/013/010.jxl","secs":0.42,"eta_s":84.5,"bytes":451234}"#;
         match parse_event_line(done_line).expect("tile_done") {
             RenderEvent::TileDone {
                 tx,
@@ -3381,12 +3441,14 @@ mod tests {
                 zoom,
                 path,
                 elapsed_s,
+                eta_s,
                 skipped,
                 ..
             } => {
                 assert_eq!((tx, ty, zoom), (10, 13, 7));
                 assert_eq!(path, "tiles/z7/013/010.jxl");
                 assert!((elapsed_s - 0.42).abs() < 1e-3);
+                assert_eq!(eta_s, Some(84.5));
                 assert!(!skipped);
             }
             other => panic!("unexpected: {other:?}"),
@@ -3415,6 +3477,62 @@ mod tests {
         ));
 
         assert!(parse_event_line("Regular renderer log line without prefix").is_none());
+    }
+
+    #[test]
+    fn zoom_work_outlives_the_last_tile_and_survives_out_of_order_events() {
+        let mut live = LiveSpectacleState::new();
+        live.begin_session(PathBuf::new(), 4, 2048, 2, 16, "Auto".into());
+        live.completed_count = 16;
+        for count in [0, 3, 2] {
+            let line = format!(r#"@@ISLE_EVENT@@ {{"event":"stage","step":3,"name":"Building zoom levels","completed":{count},"total":5}}"#);
+            live.apply_event(&parse_event_line(&line).unwrap(), Instant::now());
+        }
+        assert_eq!(live.stage_counts, Some((3, 5)));
+        assert!(live.active && !live.succeeded);
+        live.mark_exited(false, false, Some(1), Instant::now());
+        assert!(!live.active && !live.succeeded);
+    }
+
+    #[test]
+    fn image_progress_does_not_reuse_tile_counts_or_area_selection() {
+        let mut live = LiveSpectacleState::new();
+        live.begin_session(PathBuf::new(), 4, 2048, 2, 16, "Auto".into());
+        live.completed_tiles.insert((1, 1));
+        live.picking_subrange = true;
+        live.begin_image("Exporting depth map");
+        assert!(live.active && live.visible_pill && !live.picking_subrange);
+        assert!(live.completed_tiles.is_empty() && live.total_count == 0);
+        let event = parse_event_line(
+            r#"@@ISLE_EVENT@@ {"event":"depth_progress","completed":2,"total":4}"#,
+        ).unwrap();
+        live.apply_event(&event, Instant::now());
+        assert_eq!(live.stage_counts, Some((2, 4)));
+        let event = parse_event_line(
+            r#"@@ISLE_EVENT@@ {"event":"depth_progress","saving":true,"completed":8192,"total":32768}"#,
+        ).unwrap();
+        live.apply_event(&event, Instant::now());
+        assert!(live.phase.contains("Saving"));
+        assert_eq!(live.stage_counts, Some((8192, 32768)));
+        live.mark_exited(false, true, None, Instant::now());
+        assert!(!live.active && live.last_error.is_none());
+
+        let mut cfg = RenderConfig::new(Path::new("."), None);
+        assert_eq!(cfg.image_filename().as_deref(), Some("preview_4096.png"));
+        assert!(cfg.build_image_args().windows(2).any(|a| a == ["--preview", "4096"]));
+        cfg.product = RenderProduct::Depth;
+        assert_eq!(cfg.image_filename().as_deref(), Some("depth_4096.png"));
+        for size in [2048, 4096, 8192, 16384, 32768] {
+            cfg.depth_size = size;
+            let file = cfg.image_filename().unwrap();
+            assert!(crate::map_source::DEPTH_FILES.contains(&file.as_str()));
+            assert!(cfg.build_image_args().windows(2).any(|a| a[0] == "--depth-map" && a[1] == size.to_string()));
+        }
+        cfg.grass = false;
+        assert!(cfg.build_image_args().iter().any(|a| a == "--no-grass"));
+        cfg.output_format = OutputFormat::Png;
+        cfg.sync_default_out_dir(Path::new("."));
+        assert!(cfg.out_dir.ends_with("gateway_z7_png"));
     }
 
     #[test]
@@ -3460,6 +3578,7 @@ mod tests {
                 zoom: 3,
                 path: "tiles/z3/001/002.jxl".into(),
                 elapsed_s: 0.5,
+                eta_s: Some(24.),
                 completed: 1,
                 total: 64,
                 skipped: false,
@@ -3471,7 +3590,8 @@ mod tests {
         assert!(st.completed_tiles.contains(&(2, 1)));
         assert!(st.recent_arrivals.contains_key(&(3, 2, 1)));
         assert!((st.avg_sec_per_tile().unwrap() - 0.5).abs() < 1e-4);
-        assert!((st.eta_seconds().unwrap() - 31.5).abs() < 1e-3);
+        assert_eq!(st.eta_seconds(now), Some(24.));
+        assert_eq!(st.eta_seconds(now + std::time::Duration::from_secs(3)), Some(21.));
 
         assert_eq!(parse_tile_range_str("34,43..35,44", 75), Some((34, 43, 35, 44)));
         assert_eq!(parse_tile_range_str("10,12", 75), Some((10, 12, 10, 12)));
@@ -3621,20 +3741,69 @@ mod tests {
     }
 
     #[test]
+    fn bundled_inputs_and_render_revisions() {
+        let project = std::env::temp_dir().join(format!("studio-inputs-{}", std::process::id()));
+        std::fs::create_dir(&project).unwrap();
+        let root = project.join("dist/linux");
+        for file in ["viewer/Cargo.toml", "extractor/IsleMapExtractor.csproj", "setup.json",
+            "extracted/gateway/manifest.json", "extracted/gateway/landscape/heightmap.u16"] {
+            let path = project.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let old = root.join("output/gateway_z7");
+        std::fs::create_dir_all(old.join("tiles")).unwrap();
+        assert_eq!(discovery::default_input(&root, "setup.json"), project.join("setup.json"));
+        std::fs::write(root.join("setup.json"), b"").unwrap();
+        assert_eq!(discovery::default_input(&root, "setup.json"), root.join("setup.json"));
+        let mut cfg = RenderConfig::new(&root, None);
+        assert_eq!(cfg.scene_dir, project.join("extracted/gateway"));
+        assert_eq!(cfg.out_dir, root.join("output/gateway_z7_v4"));
+        std::fs::write(old.join("pyramid_manifest.json"), br#"{"render_revision":2}"#).unwrap();
+        cfg.sync_default_out_dir(&root);
+        assert_eq!(cfg.out_dir, root.join("output/gateway_z7_v4"));
+        std::fs::write(old.join("pyramid_manifest.json"), br#"{"render_revision":4}"#).unwrap();
+        cfg.sync_default_out_dir(&root);
+        assert_eq!(cfg.out_dir, old);
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
     fn render_config_auto_separates_output_dirs_per_grid_and_tile_size() {
         let root = std::path::Path::new("/tmp/isle_test_repo");
         let mut cfg = render_runner::RenderConfig::new(root, None);
         assert_eq!(cfg.out_dir, root.join("output/gateway_z7"));
+
+        cfg.product = RenderProduct::Tiles;
+        cfg.sync_default_out_dir(root);
+        assert_eq!(cfg.grid_preset.label(), "Large");
+        assert_eq!(cfg.grid, 38);
+        assert!(cfg.build_render_args().windows(2).any(|a| a == ["--grid", "38"]));
+        assert_eq!(cfg.out_dir, root.join("output/gateway_38x38_2048"));
 
         cfg.grid = 16;
         cfg.tile_size = 4096;
         cfg.sync_default_out_dir(root);
         assert_eq!(cfg.out_dir, root.join("output/gateway_16x16_4096"));
 
-        cfg.grid = 75;
+        cfg.grid_preset = render_runner::GridPreset::Ultra75;
+        cfg.grid = cfg.grid_preset.grid_value().unwrap();
         cfg.tile_size = 2048;
         cfg.sync_default_out_dir(root);
+        assert!(cfg.build_render_args().windows(2).any(|a| a == ["--grid", "75"]));
         assert_eq!(cfg.out_dir, root.join("output/gateway_z7"));
+
+        let day = cfg.out_dir.clone();
+        cfg.look.light = render_runner::LightingPreset::Moonlight.light();
+        cfg.sync_default_out_dir(root);
+        let night = cfg.out_dir.clone();
+        assert_ne!(day, night);
+        cfg.sun_samples = 4;
+        cfg.sync_default_out_dir(root);
+        assert_ne!(night, cfg.out_dir);
+        cfg.sun_samples = 8;
+        cfg.sync_default_out_dir(root);
+        assert_eq!(night, cfg.out_dir);
 
         // Manual custom directory must never be overwritten by preset changes
         cfg.out_dir = root.join("output/my_custom_render");

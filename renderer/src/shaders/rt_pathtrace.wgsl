@@ -35,7 +35,7 @@ struct PtUniforms {
     sun_color_gi_samples: vec4<f32>,// (sun_r, sun_g, sun_b, f32(gi_samples))
     landscape_bounds: vec4<f32>,    // (origin_x, origin_y, inv_w, inv_h)
     dims_origin: vec4<i32>,         // (buf_w, buf_h, global_px_origin_x, global_px_origin_y)
-    extra: vec4<f32>,               // (ocean_height_cm, 0, 0, 0)
+    extra: vec4<f32>,               // (ocean_height_cm, overcast, first row, 0)
 };
 
 // Group 0: Persistent global RT scene bindings
@@ -220,9 +220,16 @@ fn trace_far_terrain_shadow(origin: vec3<f32>, dir: vec3<f32>, start_dist: f32) 
     return 1.0;
 }
 
-fn world_pos_from_pixel(coord: vec2<i32>, depth_ndc: f32) -> vec3<f32> {
-    let wx = pt.world_origin_step.x + (f32(coord.x) + 0.5) * pt.world_origin_step.z;
-    let wy = pt.world_origin_step.y + (f32(coord.y) + 0.5) * pt.world_origin_step.w;
+// Vulkan standard 4x sample locations, relative to the top-left pixel corner.
+// Pair depth with its actual location so sloping triangles do not shadow themselves.
+fn world_pos_from_pixel(coord: vec2<i32>, sample: i32, depth_ndc: f32) -> vec3<f32> {
+    let offsets = array<vec2<f32>, 4>(
+        vec2<f32>(0.375, 0.125), vec2<f32>(0.875, 0.375),
+        vec2<f32>(0.125, 0.625), vec2<f32>(0.625, 0.875)
+    );
+    let pixel = vec2<f32>(coord) + offsets[sample];
+    let wx = pt.world_origin_step.x + pixel.x * pt.world_origin_step.z;
+    let wy = pt.world_origin_step.y + pixel.y * pt.world_origin_step.w;
     let wz = pt.depth_range_px.x + depth_ndc * (pt.depth_range_px.y - pt.depth_range_px.x);
     return vec3<f32>(wx, wy, wz);
 }
@@ -235,7 +242,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bw = pt.dims_origin.x;
     let bh = pt.dims_origin.y;
     let px = i32(gid.x);
-    let py = i32(gid.y);
+    let py = i32(gid.y) + i32(pt.extra.z);
     if (px >= bw || py >= bh) {
         return;
     }
@@ -279,7 +286,7 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_foliage = (fg_flags & 1u) != 0u;
     let is_grass = (fg_flags & 2u) != 0u;
 
-    let wp = world_pos_from_pixel(coord, min_d);
+    let wp = world_pos_from_pixel(coord, fg_idx, min_d);
     // Seabed deeper than 6 m below ocean level is >99.7% attenuated by ocean water: skip all 24+ rays!
     if (wp.z < pt.extra.x - 600.0) {
         textureStore(out_gi, coord, vec4<f32>(0.45, 0.58, 0.78, 1.0));
@@ -386,9 +393,10 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // On MSAA depth-split edges (e.g. grass blade / tree edge over ground), trace shadow on background depth too!
     var sun_vis_bg = sun_vis_fg;
-    var split_mid_d = 0.0;
-    if (depth_split_cm > 14.0 && bg_idx != fg_idx) {
-        let bg_wp = world_pos_from_pixel(coord, max_d);
+    var bg_mask = 0u;
+    let bg_wp = world_pos_from_pixel(coord, bg_idx, max_d);
+    let separation = abs(dot(bg_wp - wp, geo_n));
+    if (depth_split_cm > 14.0 && bg_idx != fg_idx && separation > max(1.5, px_cm * 0.06)) {
         let bg_geo_n = normalize(textureLoad(gb2_msaa, coord, bg_idx).xyz);
         let bg_origin = bg_wp + bg_geo_n * normal_eps + sun_dir * (normal_eps * 0.35);
         var bg_sum = 0.0;
@@ -422,7 +430,14 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
         sun_vis_bg = bg_sum / f32(bg_rays);
-        split_mid_d = (min_d + max_d) * 0.5;
+        // Classify at full precision. A normalized depth threshold loses
+        // tens of centimetres when written to the half-float shadow target.
+        let midpoint = (min_d + max_d) * 0.5;
+        for (var s = 0; s < 4; s++) {
+            if (textureLoad(depth_msaa, coord, s) > midpoint) {
+                bg_mask |= 1u << u32(s);
+            }
+        }
     }
 
     // =========================================================================
@@ -577,6 +592,6 @@ fn cs_pathtrace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sky_vis = sky_vis_sum * inv_gi;
 
     textureStore(out_gi, coord, vec4<f32>(indirect_irrad, sky_vis));
-    textureStore(out_shad, coord, vec4<f32>(sun_vis_fg, sun_vis_bg, penumbra_px, split_mid_d));
+    textureStore(out_shad, coord, vec4<f32>(sun_vis_fg, sun_vis_bg, penumbra_px, f32(bg_mask)));
     textureStore(out_guide, coord, vec4<f32>(geo_n.x, geo_n.y, wp.z, f32(fg_flags)));
 }

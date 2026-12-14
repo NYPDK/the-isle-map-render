@@ -12,6 +12,13 @@ use std::thread;
 pub const EVENT_PREFIX: &str = "@@ISLE_EVENT@@";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RenderProduct {
+    Image,
+    Tiles,
+    Depth,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GridPreset {
     FastPreview4,
     Medium16,
@@ -23,10 +30,10 @@ pub enum GridPreset {
 impl GridPreset {
     pub fn label(self) -> &'static str {
         match self {
-            GridPreset::FastPreview4 => "4x4 Fast Preview",
-            GridPreset::Medium16 => "16x16 Medium",
-            GridPreset::High38 => "38x38 High",
-            GridPreset::Ultra75 => "75x75 Ultra (23.6 GP)",
+            GridPreset::FastPreview4 => "Small",
+            GridPreset::Medium16 => "Medium",
+            GridPreset::High38 => "Large",
+            GridPreset::Ultra75 => "Ultra",
             GridPreset::Custom => "Custom",
         }
     }
@@ -42,70 +49,10 @@ impl GridPreset {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum RenderStyleMode {
-    Realistic,
-    Unlit,
-    Topographic,
-}
-
-impl RenderStyleMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            RenderStyleMode::Realistic => "Realistic RT",
-            RenderStyleMode::Unlit => "Unlit Albedo",
-            RenderStyleMode::Topographic => "Topographic",
-        }
-    }
-
-    pub fn cli_name(self) -> &'static str {
-        match self {
-            RenderStyleMode::Realistic => "realistic",
-            RenderStyleMode::Unlit => "unlit",
-            RenderStyleMode::Topographic => "topographic",
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum LightingPreset {
-    Reference,
-    GoldenHour,
-    Dramatic,
-    Overcast,
-    Custom,
-}
-
-impl LightingPreset {
-    pub fn label(self) -> &'static str {
-        match self {
-            LightingPreset::Reference => "Reference",
-            LightingPreset::GoldenHour => "Golden Hour",
-            LightingPreset::Dramatic => "Dramatic",
-            LightingPreset::Overcast => "Overcast",
-            LightingPreset::Custom => "Custom",
-        }
-    }
-
-    pub fn cli_name(self) -> &'static str {
-        match self {
-            LightingPreset::Reference | LightingPreset::Custom => "reference",
-            LightingPreset::GoldenHour => "golden_hour",
-            LightingPreset::Dramatic => "dramatic",
-            LightingPreset::Overcast => "overcast",
-        }
-    }
-
-    /// Default (sun_elevation_deg, sun_azimuth_deg, exposure, saturation) calibrated to isle-map-render
-    pub fn defaults(self) -> (f32, f32, f32, f32) {
-        match self {
-            LightingPreset::Reference | LightingPreset::Custom => (47.0, 225.0, 1.82, 1.06),
-            LightingPreset::GoldenHour => (19.0, 240.0, 2.08, 1.12),
-            LightingPreset::Dramatic => (28.0, 215.0, 1.94, 1.08),
-            LightingPreset::Overcast => (56.0, 225.0, 1.98, 0.96),
-        }
-    }
-}
+pub use crate::appearance::{LightingPreset, RenderStyle as RenderStyleMode};
+use crate::appearance::{Appearance, RENDER_REVISION};
+use crate::styles::StyleLibrary;
+use clap::ValueEnum;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuDeviceInfo {
@@ -137,18 +84,19 @@ pub struct RenderConfig {
     pub renderer_bin: PathBuf,
     pub scene_dir: PathBuf,
     pub out_dir: PathBuf,
+    pub product: RenderProduct,
+    pub depth_size: u32,
     pub grid_preset: GridPreset,
     pub grid: u32,
     pub tile_size: u32,
-    pub style_mode: RenderStyleMode,
+    pub look: Appearance,
+    pub styles: StyleLibrary,
+    pub edit_light: bool,
     pub use_rt: bool,
     pub sun_samples: u32,
     pub gi_samples: u32,
-    pub lighting_preset: LightingPreset,
-    pub sun_elevation: f32,
-    pub sun_azimuth: f32,
-    pub exposure: f32,
-    pub saturation: f32,
+    pub live_preview: bool,
+    pub preview_rt: bool,
     pub output_format: OutputFormat,
     pub jxl_distance: f32,
     pub jxl_effort: u8,
@@ -162,15 +110,23 @@ pub struct RenderConfig {
     pub out_dir_customized: bool,
 }
 
+fn current_render(dir: &Path) -> bool {
+    std::fs::read(dir.join("pyramid_manifest.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+        .and_then(|manifest| manifest["render_revision"].as_u64())
+        == Some(u64::from(RENDER_REVISION))
+}
+
 impl RenderConfig {
     pub fn new(repo_root: &Path, renderer_bin: Option<PathBuf>) -> Self {
-        let (elev, azim, exp, sat) = LightingPreset::Reference.defaults();
+        let grid_preset = GridPreset::High38;
         let default_exe = if cfg!(windows) {
             "isle-map-render.exe"
         } else {
             "isle-map-render"
         };
-        Self {
+        let mut cfg = Self {
             renderer_bin: renderer_bin.unwrap_or_else(|| {
                 repo_root
                     .join("renderer")
@@ -178,20 +134,21 @@ impl RenderConfig {
                     .join("release")
                     .join(default_exe)
             }),
-            scene_dir: repo_root.join("extracted").join("gateway"),
-            out_dir: repo_root.join("output").join("gateway_z7"),
-            grid_preset: GridPreset::Ultra75,
-            grid: 75,
+            scene_dir: crate::discovery::default_input(repo_root, "extracted/gateway"),
+            out_dir: PathBuf::new(),
+            product: RenderProduct::Image,
+            depth_size: 4096,
+            grid_preset,
+            grid: grid_preset.grid_value().expect("Default tile size must have a grid"),
             tile_size: 2048,
-            style_mode: RenderStyleMode::Realistic,
+            look: Appearance::default(),
+            styles: StyleLibrary::load(repo_root),
+            edit_light: false,
             use_rt: true,
             sun_samples: 8,
             gi_samples: 16,
-            lighting_preset: LightingPreset::Reference,
-            sun_elevation: elev,
-            sun_azimuth: azim,
-            exposure: exp,
-            saturation: sat,
+            live_preview: false,
+            preview_rt: false,
             output_format: OutputFormat::Jxl,
             jxl_distance: 1.0,
             jxl_effort: 5,
@@ -202,6 +159,17 @@ impl RenderConfig {
             device_id: "auto".to_string(),
             auto_build_pyramid: true,
             out_dir_customized: false,
+        };
+        cfg.sync_default_out_dir(repo_root);
+        cfg
+    }
+
+    pub fn tile_settings(&self) -> crate::appearance::TileSettings {
+        crate::appearance::TileSettings {
+            look: self.look,
+            rays: (self.look.style.mode() == 0 && self.use_rt)
+                .then_some([self.sun_samples, self.gi_samples]),
+            grass: self.grass.then_some(self.grass_density),
         }
     }
 
@@ -218,12 +186,29 @@ impl RenderConfig {
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("gateway");
-        let folder = if self.grid == 75 && self.tile_size == 2048 {
+        // Keep the existing image and depth destinations independent of tile size.
+        let folder = if self.product != RenderProduct::Tiles || (self.grid == 75 && self.tile_size == 2048) {
             format!("{scene_slug}_z7")
         } else {
             format!("{scene_slug}_{}x{}_{}", self.grid, self.grid, self.tile_size)
         };
-        self.out_dir = repo_root.join("output").join(folder);
+        let folder = if self.output_format == OutputFormat::Png {
+            format!("{folder}_png")
+        } else {
+            folder
+        };
+        let folder = if self.product == RenderProduct::Tiles {
+            format!("{folder}{}", self.tile_settings().suffix())
+        } else {
+            folder
+        };
+        let base = repo_root.join("output").join(&folder);
+        // Keep different versions of the ocean and shadows out of the same map.
+        self.out_dir = if base.join("tiles").is_dir() && !current_render(&base) {
+            repo_root.join("output").join(format!("{folder}_v{RENDER_REVISION}"))
+        } else {
+            base
+        };
     }
 
     pub fn encode_options(&self) -> EncodeOptions {
@@ -234,13 +219,71 @@ impl RenderConfig {
         }
     }
 
-    /// Builds the CLI argument list for native `isle-map-render` with live JSONL tile streaming.
-    pub fn build_render_args(&self) -> Vec<String> {
+    /// Scene and device options shared by depth, color images and tiles.
+    fn scene_args(&self) -> Vec<String> {
+        let mut args = self.input_args();
+        args.extend(["--out".into(), self.out_dir.to_string_lossy().into_owned()]);
+        args
+    }
+
+    fn input_args(&self) -> Vec<String> {
         let mut args = vec![
             "--scene".to_string(),
             self.scene_dir.to_string_lossy().to_string(),
-            "--out".to_string(),
-            self.out_dir.to_string_lossy().to_string(),
+            "--grass-density".to_string(),
+            self.grass_density.clamp(0.0, 2.0).to_string(),
+            "--device".to_string(),
+            if self.device_id.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                self.device_id.trim().to_string()
+            },
+        ];
+
+        if !self.grass {
+            args.push("--no-grass".to_string());
+        }
+        args
+    }
+
+    fn color_args(&self) -> Vec<String> {
+        let mut args = self.scene_args();
+        let style = self.look.style;
+        let preset = self.look.light.base;
+        args.extend([
+            "--style".into(), style.to_possible_value().unwrap().get_name().into(),
+            "--preset".into(), preset.to_possible_value().unwrap().get_name().into(),
+            "--sun-samples".into(), self.sun_samples.clamp(1, 32).to_string(),
+            "--gi-samples".into(), self.gi_samples.clamp(1, 32).to_string(),
+        ]);
+        if self.look != Appearance::new(style, preset) {
+            args.extend(["--look".into(), serde_json::to_string(&self.look).unwrap()]);
+        }
+        if !self.use_rt || style.mode() != 0 {
+            args.push("--no-rt".to_string());
+        }
+        args
+    }
+
+    pub(crate) fn lighting_args(&self) -> Vec<String> {
+        let mut args = self.input_args();
+        args.extend([
+            "--lighting-preview".into(), "--interactive".into(),
+            "--style".into(), match self.look.style.mode() {
+                1 => "unlit", 2 => "topographic", _ => "realistic",
+            }.into(),
+            "--sun-samples".into(), self.sun_samples.clamp(1, 32).to_string(),
+            "--gi-samples".into(), self.gi_samples.clamp(1, 32).to_string(),
+        ]);
+        if !self.preview_rt || !self.use_rt || self.look.style.mode() != 0 {
+            args.push("--no-rt".into());
+        }
+        args
+    }
+
+    pub fn build_render_args(&self) -> Vec<String> {
+        let mut args = self.color_args();
+        args.extend([
             "--grid".to_string(),
             self.grid.max(1).to_string(),
             "--tile-size".to_string(),
@@ -252,51 +295,7 @@ impl RenderConfig {
             format!("{:.2}", self.jxl_distance.clamp(0.25, 4.0)),
             "--jxl-effort".to_string(),
             self.jxl_effort.clamp(1, 9).to_string(),
-            "--style".to_string(),
-            self.style_mode.cli_name().to_string(),
-            "--preset".to_string(),
-            self.lighting_preset.cli_name().to_string(),
-            "--sun-samples".to_string(),
-            self.sun_samples.clamp(1, 32).to_string(),
-            "--gi-samples".to_string(),
-            self.gi_samples.clamp(1, 32).to_string(),
-            "--grass-density".to_string(),
-            format!("{:.2}", self.grass_density.clamp(0.0, 2.0)),
-            "--device".to_string(),
-            if self.device_id.trim().is_empty() {
-                "auto".to_string()
-            } else {
-                self.device_id.trim().to_string()
-            },
-        ];
-
-        let (def_e, def_a, def_x, def_s) = self.lighting_preset.defaults();
-        if self.lighting_preset == LightingPreset::Custom || (self.sun_elevation - def_e).abs() > 0.05
-        {
-            args.push("--sun-elevation".to_string());
-            args.push(format!("{:.2}", self.sun_elevation));
-        }
-        if self.lighting_preset == LightingPreset::Custom || (self.sun_azimuth - def_a).abs() > 0.05
-        {
-            args.push("--sun-azimuth".to_string());
-            args.push(format!("{:.2}", self.sun_azimuth));
-        }
-        if self.lighting_preset == LightingPreset::Custom || (self.exposure - def_x).abs() > 0.01 {
-            args.push("--exposure".to_string());
-            args.push(format!("{:.2}", self.exposure));
-        }
-        if self.lighting_preset == LightingPreset::Custom || (self.saturation - def_s).abs() > 0.01
-        {
-            args.push("--saturation".to_string());
-            args.push(format!("{:.2}", self.saturation));
-        }
-
-        if !self.use_rt {
-            args.push("--no-rt".to_string());
-        }
-        if !self.grass {
-            args.push("--no-grass".to_string());
-        }
+        ]);
         if self.resume {
             args.push("--resume".to_string());
         }
@@ -318,63 +317,35 @@ impl RenderConfig {
         vec!["--list-devices".to_string()]
     }
 
-    pub fn build_preview_args(&self, dim: u32) -> Vec<String> {
-        let mut args = vec![
-            "--scene".to_string(),
-            self.scene_dir.to_string_lossy().to_string(),
-            "--out".to_string(),
-            self.out_dir.to_string_lossy().to_string(),
-            "--preview".to_string(),
-            dim.to_string(),
-            "--style".to_string(),
-            self.style_mode.cli_name().to_string(),
-            "--preset".to_string(),
-            self.lighting_preset.cli_name().to_string(),
-            "--sun-samples".to_string(),
-            self.sun_samples.clamp(1, 32).to_string(),
-            "--gi-samples".to_string(),
-            self.gi_samples.clamp(1, 32).to_string(),
-            "--grass-density".to_string(),
-            format!("{:.2}", self.grass_density.clamp(0.0, 2.0)),
-            "--device".to_string(),
-            if self.device_id.trim().is_empty() {
-                "auto".to_string()
-            } else {
-                self.device_id.trim().to_string()
-            },
-        ];
-        if !self.use_rt {
-            args.push("--no-rt".to_string());
+    pub fn image_filename(&self) -> Option<String> {
+        match self.product {
+            RenderProduct::Image => Some("preview_4096.png".into()),
+            RenderProduct::Depth => Some(format!("depth_{}.png", self.depth_size)),
+            RenderProduct::Tiles => None,
         }
-        if !self.grass {
-            args.push("--no-grass".to_string());
+    }
+
+    pub fn build_image_args(&self) -> Vec<String> {
+        if self.product == RenderProduct::Depth {
+            let mut args = self.scene_args();
+            args.extend(["--depth-map".into(), self.depth_size.to_string(), "--events-jsonl".into()]);
+            args
+        } else {
+            let mut args = self.color_args();
+            args.extend(["--preview".into(), "4096".into(), "--events-jsonl".into()]);
+            args
         }
-        let (def_e, def_a, def_x, def_s) = self.lighting_preset.defaults();
-        if self.lighting_preset == LightingPreset::Custom || (self.sun_elevation - def_e).abs() > 0.05
-        {
-            args.push("--sun-elevation".to_string());
-            args.push(format!("{:.2}", self.sun_elevation));
-        }
-        if self.lighting_preset == LightingPreset::Custom || (self.sun_azimuth - def_a).abs() > 0.05
-        {
-            args.push("--sun-azimuth".to_string());
-            args.push(format!("{:.2}", self.sun_azimuth));
-        }
-        if self.lighting_preset == LightingPreset::Custom || (self.exposure - def_x).abs() > 0.01 {
-            args.push("--exposure".to_string());
-            args.push(format!("{:.2}", self.exposure));
-        }
-        if self.lighting_preset == LightingPreset::Custom || (self.saturation - def_s).abs() > 0.01
-        {
-            args.push("--saturation".to_string());
-            args.push(format!("{:.2}", self.saturation));
-        }
-        args
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RenderEvent {
+    Stage { step: u8, name: String, completed: u32, total: u32 },
+    DepthProgress {
+        completed: u32,
+        total: u32,
+        saving: bool,
+    },
     Devices {
         devices: Vec<GpuDeviceInfo>,
     },
@@ -408,6 +379,7 @@ pub enum RenderEvent {
         zoom: u32,
         path: String,
         elapsed_s: f32,
+        eta_s: Option<f32>,
         completed: u32,
         total: u32,
         skipped: bool,
@@ -564,6 +536,17 @@ pub fn parse_event_line(line: &str) -> Option<RenderEvent> {
                 .collect();
             Some(RenderEvent::Devices { devices })
         }
+        "stage" => Some(RenderEvent::Stage {
+            step: get_u32(&["step"]).unwrap_or(2).clamp(1, 3) as u8,
+            name: get_str(&["name"])?,
+            completed: get_u32(&["completed"]).unwrap_or(0),
+            total: get_u32(&["total"]).unwrap_or(0),
+        }),
+        "depth_progress" => Some(RenderEvent::DepthProgress {
+            completed: get_u32(&["completed"])?,
+            total: get_u32(&["total"])?,
+            saving: val.get("saving").and_then(|v| v.as_bool()).unwrap_or(false),
+        }),
         "init" => Some(RenderEvent::Init {
             grid: get_u32(&["grid"]),
             tile_size: get_u32(&["tile_size"]),
@@ -603,6 +586,7 @@ pub fn parse_event_line(line: &str) -> Option<RenderEvent> {
             zoom: get_u32(&["zoom", "z"]).unwrap_or(0),
             path: get_str(&["path"]).unwrap_or_default(),
             elapsed_s: get_f32(&["secs", "elapsed_s", "seconds", "duration_s"]).unwrap_or(0.0),
+            eta_s: get_f32(&["eta_s"]).filter(|t| t.is_finite() && *t >= 0.),
             completed: get_u32(&["completed", "done"]).unwrap_or(0),
             total: get_u32(&["total"]).unwrap_or(0),
             skipped: val
@@ -637,8 +621,8 @@ pub fn parse_event_line(line: &str) -> Option<RenderEvent> {
 pub enum RenderMsg {
     Event(RenderEvent),
     LogLine(String),
-    PreviewReady(PathBuf),
     ProcessExited {
+        image_path: Option<PathBuf>,
         success: bool,
         code: Option<i32>,
         cancelled: bool,
@@ -656,6 +640,29 @@ pub struct RenderRunner {
     pub running: bool,
     pub probing: bool,
     pub cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) fn renderer_command(bin: &Path) -> Command {
+    // Only lower the child process priority. Keep the foreground viewer responsive.
+    #[cfg(target_os = "linux")]
+    let mut cmd = if Path::new("/usr/bin/nice").is_file() {
+        let mut c = Command::new("/usr/bin/nice");
+        c.args(["-n", "10"]).arg(bin);
+        c
+    } else {
+        Command::new(bin)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08004000); // No console, below normal priority
+    }
+    let cores = thread::available_parallelism().map(usize::from).unwrap_or(2);
+    let workers = (cores / 3).clamp(1, 4);
+    cmd.env("RAYON_NUM_THREADS", workers.to_string());
+    cmd
 }
 
 impl Default for RenderRunner {
@@ -696,7 +703,7 @@ impl RenderRunner {
                     ))));
                     return;
                 }
-                let output = Command::new(&bin)
+                let output = renderer_command(&bin)
                     .args(&args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -745,19 +752,38 @@ impl RenderRunner {
     }
 
     pub fn start_render(&mut self, cfg: &RenderConfig) -> Result<()> {
+        if cfg.out_dir.join("tiles").exists() && (cfg.resume || !cfg.tile_range.trim().is_empty()) {
+            let manifest = std::fs::read(cfg.out_dir.join("pyramid_manifest.json")).ok()
+                .and_then(|b| serde_json::from_slice::<crate::map_source::PyramidManifest>(&b).ok());
+            let compatible = manifest.is_some_and(|m| {
+                let Some(previous) = m.tile_settings else { return false };
+                let mut requested = cfg.tile_settings();
+                // The chosen GPU may fall back to raster. The renderer checks
+                // the actual backend again before writing any files.
+                if previous.rays.is_none() {
+                    requested.rays = None;
+                }
+                m.render_revision == RENDER_REVISION && previous == requested
+                    && m.grid == cfg.grid && m.tile_size == cfg.tile_size
+                    && m.format == cfg.output_format.ext()
+            });
+            if !compatible {
+                bail!("These tiles have different settings. Choose an empty folder or render the whole map with tile reuse off.");
+            }
+        }
         let args = cfg.build_render_args();
         self.spawn_process(&cfg.renderer_bin, &cfg.scene_dir, &cfg.out_dir, &args, None)
     }
 
-    pub fn start_preview(&mut self, cfg: &RenderConfig, dim: u32) -> Result<()> {
-        let args = cfg.build_preview_args(dim);
-        let preview_path = cfg.out_dir.join(format!("preview_{dim}.png"));
+    pub fn start_image(&mut self, cfg: &RenderConfig) -> Result<()> {
+        let args = cfg.build_image_args();
+        let image_path = cfg.out_dir.join(cfg.image_filename().context("Choose an image output")?);
         self.spawn_process(
             &cfg.renderer_bin,
             &cfg.scene_dir,
             &cfg.out_dir,
             &args,
-            Some(preview_path),
+            Some(image_path),
         )
     }
 
@@ -767,10 +793,10 @@ impl RenderRunner {
         scene_dir: &Path,
         out_dir: &Path,
         args: &[String],
-        preview_target: Option<PathBuf>,
+        image_path: Option<PathBuf>,
     ) -> Result<()> {
         if self.running {
-            bail!("A Vulkan RT render is already running");
+            bail!("A render is already running");
         }
         if !bin.is_file() {
             bail!(
@@ -788,8 +814,11 @@ impl RenderRunner {
             format!("Failed to create output directory {}", out_dir.display())
         })?;
 
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
+        let mut cmd = renderer_command(bin);
+        let cores = thread::available_parallelism().map(usize::from).unwrap_or(2);
+        cmd
+            .args(args)
+            .args(["--interactive", "--encode-threads", if cores >= 8 { "2" } else { "1" }])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -888,14 +917,8 @@ impl RenderRunner {
                 let was_cancelled =
                     cancelled_arc.load(std::sync::atomic::Ordering::SeqCst);
                 let (success, code) = exit_result.unwrap_or((false, None));
-                if success && !was_cancelled {
-                    if let Some(p) = preview_target {
-                        if p.is_file() {
-                            let _ = tx.send(RenderMsg::PreviewReady(p));
-                        }
-                    }
-                }
                 let _ = tx.send(RenderMsg::ProcessExited {
+                    image_path,
                     success,
                     code,
                     cancelled: was_cancelled,

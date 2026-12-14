@@ -916,7 +916,7 @@ public sealed class AssetRegistry
         }
         else if (isMasterRock)
         {
-            // True UE5 M_MasterRock: apply real Rock Desaturation (before Rock Color in shaders.wgsl!) & preserve true tonal range!
+            // Apply M_MasterRock desaturation before the rock color adjustment in map.wgsl.
             if (allScalars.TryGetValue("Rock Desaturation", out var rDesat))
                 entry.Desaturation = Math.Clamp(rDesat, 0f, 1.0f);
             if (allScalars.TryGetValue("Rock Tiling", out var rTile) && rTile > 0.02f && rTile < 50f)

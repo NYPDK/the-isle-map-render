@@ -10,6 +10,11 @@
     <NoWarn>NU1902;NU1903</NoWarn>
   </PropertyGroup>
 
+  <ItemGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win'))">
+    <!-- Use Windows language services without depending on an ICU installation. -->
+    <RuntimeHostConfigurationOption Include="System.Globalization.UseNls" Value="true" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\vendor\CUE4Parse\CUE4Parse\CUE4Parse.csproj" />
     <ProjectReference Include="..\vendor\CUE4Parse\CUE4Parse-Conversion\CUE4Parse-Conversion.csproj" />

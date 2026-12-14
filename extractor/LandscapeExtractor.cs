@@ -133,8 +133,10 @@ public sealed class LandscapeExtractor
         // Cache decoded grass type varieties if includeGrass is enabled
         var grassVarietyCache = new Dictionary<string, List<GrassVarietyResolved>>(StringComparer.OrdinalIgnoreCase);
 
+        int terrainIndex = 0;
         foreach (var (_, comp, pLoc, pScale) in compEntries)
         {
+            Program.Progress("Preparing terrain", terrainIndex++, compEntries.Count);
             var hmTex = comp.GetHeightmap();
             if (hmTex == null) continue;
 
@@ -288,6 +290,7 @@ public sealed class LandscapeExtractor
             }
         }
 
+        Program.Progress("Writing terrain maps");
         Console.WriteLine($"[Landscape] Writing binary terrain maps to {lsDir}...");
         File.WriteAllBytes(Path.Combine(lsDir, "heightmap.u16"), MemoryMarshal.AsBytes(heightmap.AsSpan()).ToArray());
         File.WriteAllBytes(Path.Combine(lsDir, "normals.rg8"), normals);
@@ -780,8 +783,10 @@ public sealed class LandscapeExtractor
         var compBlocks = new List<(int BaseGX, int BaseGY, float Ox, float Oy, float W, float H, uint Side, List<(uint TypeId, uint SeedHash, byte[] Weights)> Layers)>();
 
         ulong totalWeightBytes = 0;
+        int grassIndex = 0;
         foreach (var (comp, pLoc, pScale) in compEntries)
         {
+            Program.Progress("Collecting grass", grassIndex++, compEntries.Count);
             if (comp.GrassData is not { NumElements: > 0, WeightOffsets: { Count: > 0 } wOffsets, HeightWeightData: { Length: > 0 } hwData })
                 continue;
             int numEl = comp.GrassData.NumElements;
@@ -844,6 +849,7 @@ public sealed class LandscapeExtractor
                 compBlocks.Add((baseGX, baseGY, compOriginX, compOriginY, compWorldW, compWorldH, (uint)side, layers));
         }
 
+        Program.Progress("Saving grass data", step: 3);
         var outPath = Path.Combine(outDir, "grass_field.bin");
         using (var bw = new BinaryWriter(new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20)))
         {

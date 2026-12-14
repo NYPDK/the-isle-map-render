@@ -44,6 +44,6 @@ fn vs_tile(@builtin(vertex_index) vi: u32) -> VertOut {
 
 @fragment
 fn fs_tile(in: VertOut) -> @location(0) vec4<f32> {
-    let col = textureSample(tile_tex, tile_sampler, in.uv).rgb;
-    return vec4<f32>(col, u.params.x);
+    let col = textureSample(tile_tex, tile_sampler, in.uv);
+    return vec4<f32>(col.rgb, col.a * u.params.x);
 }
