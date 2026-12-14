@@ -1,6 +1,6 @@
 # The Isle Map Studio guide
 
-[Download Studio](https://github.com/NYPDK/the-isle-map-render/releases/latest) · [Quick start](README.md) · [Build from source](#building-from-source) · [Command line](#command-line)
+[Download Studio](https://github.com/NYPDK/the-isle-map-render/releases/latest) · [Quick start](README.md) · [Working in Studio](#working-in-studio) · [Build from source](#building-from-source) · [Command line](#command-line)
 
 ## Portable apps
 
@@ -15,22 +15,87 @@ Studio uses the system graphics driver. Rendering requires a discrete GPU, with 
 
 ## Working in Studio
 
-- **Explore** opens a map folder or a saved image. Use the minimap and landmarks to move around, measure a distance with `M`, or plan a route with `P` and `Shift+Click`. Toggle walkable areas with `N`.
-- **Render** starts with **4K image** for a single color PNG. **Map tiles** defaults to **Large** (38 × 38 tiles). Choose **Ultra** (75 × 75) for maximum detail or select a smaller area. **Advanced settings** contains the device, sampling, grass and tile options for the selected output.
-- **Extract** prepares a scene from local game files or exports assets from an existing scene. Choose your local `keys_and_mappings.json` under **Game setup**. When running a bundle inside the project’s `dist` folder, Studio can use the project’s setup and scene if those inputs are missing from the bundle.
-- **Navigation** builds a navigation mesh or exports a saved mesh in another format.
+[Explore](#explore-a-map) · [Extract](#extract-a-scene) · [Render](#render-an-image-or-map-tiles) · [Lighting and styles](#lighting-and-styles) · [Depth maps](#export-a-depth-map)
 
-Click a workspace again or press `Tab` to collapse the side panel. Use **View** for grid (`G`), fullscreen (`F`), snapshots (`Ctrl+S`) and reload (`F5`). Press `R` to fit the map or `H` to hide and restore the interface. Click a path or **Browse** to open the same picker. It filters files for the task, accepts pasted paths and lets you create output folders. You can select a scene or map by its manifest. The navigation export picker adds the selected extension and checks before accepting an existing filename.
+These examples use a saved Gateway map. If you're starting with an empty canvas, [extract a scene](#extract-a-scene) and [render a 4K image](#render-an-image-or-map-tiles) to see your first map.
+
+### Explore a map
+
+In **Explore**, choose **Open** and select a map folder or saved image. Drag to pan, scroll to zoom, or jump to a landmark. The yellow box on the minimap shows where you are. Press `R` to fit the whole island.
+
+![Explore showing the full Gateway island, landmark buttons and minimap](docs/screenshots/explore.webp)
+
+<details>
+<summary>Measure a distance across the reservoir</summary>
+
+Jump to **Dam**, choose **Measure** (`M`) and click two points. The line below measures 537.1 meters across the water. Press `M` again to clear it.
+
+![A yellow line between two shores near the dam reads 537.1 m](docs/screenshots/measure.webp)
+
+</details>
+
+<details>
+<summary>Build a navigation mesh and plan a route</summary>
+
+With a scene ready, run **Extract** → **Extract collision**. In **Navigation**, check the scene and collision folders, then choose **Build navigation mesh**. Studio loads the mesh when it finishes. Use **Export** to save a mesh in another format.
+
+![Navigation showing the scene, collision and output folders for a Gateway mesh](docs/screenshots/navigation.webp)
+
+Back in **Explore**, press `N` to show walkable areas. Choose **Route** (`P`) and hold `Shift` while clicking the start and end points.
+
+</details>
+
+Click a workspace again or press `Tab` to collapse the side panel. Use **View** for grid (`G`), fullscreen (`F`), snapshots (`Ctrl+S`) and reload (`F5`). Press `H` to hide and restore the interface.
+
+### Extract a scene
+
+In **Extract**, choose **Extract scene**. Select your local `keys_and_mappings.json` under **Game setup** and choose a folder under **Save to**. You'll use that folder as the **Scene** in Render.
+
+<details>
+<summary>See the extraction settings</summary>
+
+![Extract scene with Game setup and Save to beside the Gateway waterfalls](docs/screenshots/extract.webp)
+
+</details>
+
+Use the **Task** menu to export assets from an existing scene. When running a bundle inside the project’s `dist` folder, Studio can use the project’s setup and scene if those inputs are missing from the bundle.
+
+### Find files and folders
+
+Click a path or **Browse** to open the same picker. It filters files for the task, accepts pasted paths and lets you create output folders. You can select a scene or map by its manifest. The navigation export picker adds the selected extension and checks before accepting an existing filename.
 
 Use **Scan folder** to search the current folder and its subfolders. Single-click a folder or paste its path to **Scan selected folder** instead. Results are specific to the field, including extracted scenes, collision data, map outputs, navigation meshes, game setup files and tools. Destination pickers look for previous outputs of the same kind. Matches with the same name stay separate. Review the folder and modification time, hover for the full path, then choose one result and click **Use selection**. You can filter by any part of the relative path. **Stop** keeps partial results and **Back to folders** restores your previous selection. Scans skip linked subfolders and stop at 500 matches.
+
+### Render an image or map tiles
+
+In **Render**, choose **4K image** for a single color PNG or **Map tiles** for a zoomable map. Tiles default to **Large** (38 × 38 tiles). Choose **Ultra** (75 × 75) for maximum detail.
+
+To render a smaller region, choose **Select area** and drag across the map. The blue box snaps to tile boundaries and shows the count as you drag. Here, the box covers 16 tiles around the Dome.
+
+![Map tiles set to Large with a blue rectangle labeled 16 tiles selected over the Dome](docs/screenshots/select-tiles.webp)
+
+Release the mouse to confirm the area. Check the tile count above **Render map tiles**, or choose **Use whole map** to clear the selection. **Advanced settings** contains the device, sampling, grass and tile options for the selected output.
 
 ### Lighting and styles
 
 Choose **Render** and an extracted scene. Turn on **Live preview** for a 512 × 512 crop around the center of the map. Pan to change the area. Preview starts with raster lighting. Choose **Ray trace this preview** to check long shadows and reflections on a compatible GPU. The preview switch leaves the final render quality unchanged.
 
-- Choose **Lighting** to start with Daylight, Golden hour, Dramatic, Overcast, Blue hour, Moonlight or Storm clouds. **Edit lighting** adjusts the current preset. Try Moonlight with a low light angle and a little mist for a night harbor. Reset returns to the selected preset.
-- Choose **Style** for Realistic, Topographic, Flat color, Silver noir, Cyanotype, Parchment or Travel poster. **Edit style & save** lets you adjust warmth, contrast, shadows, midtones, highlights and poster levels. Palette mix controls how much of the original color remains.
-- Enter a name and choose **Save**. Your colors and lighting appear together at the top of **Style**. Use a new name to save a variation. Saved styles live in `IsleMapStudio-data/styles/` next to the portable app or `styles/` in a source checkout. Copy the `style-*.json` files between machines and reopen Studio. Styles leave your scene, output folder choice and quality settings alone.
+Choose **Lighting** to start with Daylight, Golden hour, Dramatic, Overcast, Blue hour, Moonlight or Storm clouds. **Edit lighting** adjusts the current preset. The Dockyard below is in Daylight. Try Moonlight with a low light angle and a little mist for a night harbor. Reset returns to the selected preset.
+
+![Daylight controls for light direction, intensity, softness, clouds and mist beside the Dockyard](docs/screenshots/lighting.webp)
+
+Choose **Style** for Realistic, Topographic, Flat color, Silver noir, Cyanotype, Parchment or Travel poster. **Edit style & save** lets you adjust warmth, contrast, shadows, midtones, highlights and poster levels. Palette mix controls how much of the original color remains.
+
+Enter a name and choose **Save**. Your colors and lighting appear together at the top of **Style**. Use a new name to save a variation.
+
+<details>
+<summary>See the color controls and style name field</summary>
+
+![Style editor with three color swatches and a style name field beside the South Delta](docs/screenshots/style-editor.webp)
+
+</details>
+
+Saved styles live in `IsleMapStudio-data/styles/` next to the portable app or `styles/` in a source checkout. Copy the `style-*.json` files between machines and reopen Studio. Styles leave your scene, output folder choice and quality settings alone.
 
 The preview shows loading stages and elapsed time. **Restart** appears after 10 seconds. If the renderer sends no update for 90 seconds, Studio offers a retry. Adjustments reuse the worker and only the newest pending change is rendered. Closing the preview, leaving Render or starting an export releases it. Depth maps use geometry alone.
 
@@ -54,9 +119,13 @@ Studio uses separate default tile folders for changes in style, lighting, grass 
 2. Choose **2K**, **4K** (default), **8K**, **16K** or **32K**. Studio shows the exact pixel dimensions. Check **Scene** and **Save to**.
 3. Select **Export depth map**. Studio opens the finished image. It saves a separate file such as `depth_4096.png` and replaces a previous depth export of the same size in that folder.
 
+The Dome's bright roof and the individual treetops around it show how depth works. Higher surfaces appear brighter. The dark winding line to the left is the river.
+
+![Studio displaying the Dome, forest canopy and river in a grayscale Gateway depth map with 16K selected](docs/screenshots/depth-map.webp)
+
 Each pixel records the first surface seen from directly above. Treetops, roofs, glass and water surfaces can hide the terrain. Cutouts in foliage let the surface below show through. The depth pass uses scene geometry and opacity masks without lighting or shadows. It requires a discrete GPU and does not use hardware ray tracing.
 
-The PNG stores 16-bit grayscale samples. Higher surfaces are brighter. A single linear scale spans the image, with 0 for missing data, 1 for the lowest surface and 65535 for the highest. A completely flat surface is white. Studio displays an 8-bit copy and preserves the original file.
+The PNG stores 16-bit grayscale samples. A single linear scale spans the image, with 0 for missing data, 1 for the lowest surface and 65535 for the highest. A completely flat surface is white. Studio displays an 8-bit copy and preserves the original file.
 
 For **16K** (16384 × 16384) and **32K** (32768 × 32768), Studio displays a 4K preview. Use the exported PNG for full resolution. The renderer temporarily stores strips in the output folder while calculating the height range. Allow **2 GiB** of free space for 16K or **7 GiB** for 32K, including the new PNG.
 
