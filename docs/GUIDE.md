@@ -1,6 +1,6 @@
 # The Isle Map Studio guide
 
-[Download Studio](https://github.com/NYPDK/the-isle-map-render/releases/latest) · [Quick start](README.md) · [Working in Studio](#working-in-studio) · [Build from source](#building-from-source) · [Command line](#command-line)
+[Download Studio](https://github.com/NYPDK/the-isle-map-render/releases/latest) · [Quick start](../README.md) · [Working in Studio](#working-in-studio) · [Build from source](#building-from-source) · [Command line](#command-line)
 
 ## Portable apps
 
@@ -17,31 +17,33 @@ Studio uses the system graphics driver. Rendering requires a discrete GPU, with 
 
 [Explore](#explore-a-map) · [Extract](#extract-a-scene) · [Render](#render-an-image-or-map-tiles) · [Lighting and styles](#lighting-and-styles) · [Depth maps](#export-a-depth-map)
 
-These examples use a saved Gateway map. If you're starting with an empty canvas, [extract a scene](#extract-a-scene) and [render a 4K image](#render-an-image-or-map-tiles) to see your first map.
+If Studio finds a saved map, it opens in **Explore**. Otherwise, choose **Create map from game files** to get started. With a scene already available, choose **Render scene**. You can also drop a scene folder or its `manifest.json` onto Studio to open Render without starting a job.
+
+![Start screen with options to create, open or render a map](screenshots/start.webp)
 
 ### Explore a map
 
-In **Explore**, choose **Open** and select a map folder or saved image. Drag to pan, scroll to zoom, or jump to a landmark. The yellow box on the minimap shows where you are. Press `R` to fit the whole island.
+Drop a saved map folder, map manifest, PNG or JPEG XL image onto Studio, or choose **Open map** (`Ctrl+O`). Use **Pan** to drag the map and scroll to zoom. Jump to a landmark to see it up close. When part of the island is offscreen, the minimap shows your current view in yellow if there is room. Press `R` to fit the whole island. The fitted view adjusts to window and panel size changes.
 
-![Explore showing the full Gateway island, landmark buttons and minimap](docs/screenshots/explore.webp)
+![Explore showing Gateway, map tools and landmarks](screenshots/explore.webp)
 
 <details>
 <summary>Measure a distance across the reservoir</summary>
 
-Jump to **Dam**, choose **Measure** (`M`) and click two points. The line below measures 537.1 meters across the water. Press `M` again to clear it.
+Jump to **Dam**, choose **Measure** (`M`) and click two points. The line below measures 436.5 meters across the water. Choose **Pan** or press `M` again to clear it.
 
-![A yellow line between two shores near the dam reads 537.1 m](docs/screenshots/measure.webp)
+![A yellow line between two shores near the dam reads 436.5 m](screenshots/measure.webp)
 
 </details>
 
 <details>
 <summary>Build a navigation mesh and plan a route</summary>
 
-With a scene ready, run **Extract** → **Extract collision**. In **Navigation**, check the scene and collision folders, then choose **Build navigation mesh**. Studio loads the mesh when it finishes. Use **Export** to save a mesh in another format.
+After **Extract all**, choose **Use in Navigation**. Check the scene and collision folders, then choose **Build navigation mesh**. Studio loads the mesh when it finishes. Use **Export** to save a mesh in another format.
 
-![Navigation showing the scene, collision and output folders for a Gateway mesh](docs/screenshots/navigation.webp)
+![Navigation showing the scene, collision and output folders for a Gateway mesh](screenshots/navigation.webp)
 
-Back in **Explore**, press `N` to show walkable areas. Choose **Route** (`P`) and hold `Shift` while clicking the start and end points.
+Back in **Explore**, press `N` to show walkable areas. Choose **Route** (`P`) and click the start and end points. You can also hold `Shift` and click to place a point.
 
 </details>
 
@@ -49,20 +51,20 @@ Click a workspace again or press `Tab` to collapse the side panel. Use **View** 
 
 ### Extract a scene
 
-In **Extract**, choose **Extract scene**. Select your local `keys_and_mappings.json` under **Game setup** and choose a folder under **Save to**. You'll use that folder as the **Scene** in Render.
+1. In **Extract**, choose your local `keys_and_mappings.json` under **Game setup**. The [setup instructions](#portable-apps) explain how to prepare this file.
+2. Check **Save to** and the collision folder shown below it. The default scene goes in `extracted/gateway/` and includes `grass_field.bin`. Collision goes in `extracted/gateway_collision/`. Choosing a custom scene folder such as `island/` also sets the sibling folder `island_collision/`. Choose a new name to keep previous data.
+3. Click **Extract all** once. Studio runs **Scene**, **Grass** and **Collision** in order. **Stop extraction** cancels the remaining stages. Stopping or failing can leave partial files. Check **Show log** for details.
+4. Choose **Continue to Render** or **Use in Navigation**. Both workspaces pick up the completed folders automatically when idle.
 
-<details>
-<summary>See the extraction settings</summary>
+![Extract all with one game setup file and the paired output folders](screenshots/extract.webp)
 
-![Extract scene with Game setup and Save to beside the Gateway waterfalls](docs/screenshots/extract.webp)
+For an optional conversion to GLB or OBJ, choose **Export** in the Extract panel and select **Scene** or **Collision**. These conversions work offline with existing data.
 
-</details>
-
-Use the **Task** menu to export assets from an existing scene. When running a bundle inside the project’s `dist` folder, Studio can use the project’s setup and scene if those inputs are missing from the bundle.
+When running a bundle inside the project’s `dist` folder, Studio can use the project’s setup and scene if those inputs are missing from the bundle.
 
 ### Find files and folders
 
-Click a path or **Browse** to open the same picker. It filters files for the task, accepts pasted paths and lets you create output folders. You can select a scene or map by its manifest. The navigation export picker adds the selected extension and checks before accepting an existing filename.
+Click a file or folder field to open the picker. Hover over a field to see its full path. It filters files for the task, accepts pasted paths and lets you create output folders. You can select a scene or map by its manifest. The navigation export picker adds the selected extension and checks before accepting an existing filename.
 
 Use **Scan folder** to search the current folder and its subfolders. Single-click a folder or paste its path to **Scan selected folder** instead. Results are specific to the field, including extracted scenes, collision data, map outputs, navigation meshes, game setup files and tools. Destination pickers look for previous outputs of the same kind. Matches with the same name stay separate. Review the folder and modification time, hover for the full path, then choose one result and click **Use selection**. You can filter by any part of the relative path. **Stop** keeps partial results and **Back to folders** restores your previous selection. Scans skip linked subfolders and stop at 500 matches.
 
@@ -70,9 +72,11 @@ Use **Scan folder** to search the current folder and its subfolders. Single-clic
 
 In **Render**, choose **4K image** for a single color PNG or **Map tiles** for a zoomable map. Tiles default to **Large** (38 × 38 tiles). Choose **Ultra** (75 × 75) for maximum detail.
 
-To render a smaller region, choose **Select area** and drag across the map. The blue box snaps to tile boundaries and shows the count as you drag. Here, the box covers 16 tiles around the Dome.
+![Render with a 4K image selected and the scene and save folders visible](screenshots/render.webp)
 
-![Map tiles set to Large with a blue rectangle labeled 16 tiles selected over the Dome](docs/screenshots/select-tiles.webp)
+To render a smaller region, choose **Select area** and drag across the map. The blue box snaps to tile boundaries and shows the count as you drag. Here, the box covers 25 tiles around the Dome.
+
+![Map tiles set to Large with a blue rectangle labeled 25 tiles selected over the Dome](screenshots/select-tiles.webp)
 
 Release the mouse to confirm the area. Check the tile count above **Render map tiles**, or choose **Use whole map** to clear the selection. **Advanced settings** contains the device, sampling, grass and tile options for the selected output.
 
@@ -82,7 +86,7 @@ Choose **Render** and an extracted scene. Turn on **Live preview** for a 512 × 
 
 Choose **Lighting** to start with Daylight, Golden hour, Dramatic, Overcast, Blue hour, Moonlight or Storm clouds. **Edit lighting** adjusts the current preset. The Dockyard below is in Daylight. Try Moonlight with a low light angle and a little mist for a night harbor. Reset returns to the selected preset.
 
-![Daylight controls for light direction, intensity, softness, clouds and mist beside the Dockyard](docs/screenshots/lighting.webp)
+![Daylight controls for light direction, intensity, softness, clouds and mist beside the Dockyard](screenshots/lighting.webp)
 
 Choose **Style** for Realistic, Topographic, Flat color, Silver noir, Cyanotype, Parchment or Travel poster. **Edit style & save** lets you adjust warmth, contrast, shadows, midtones, highlights and poster levels. Palette mix controls how much of the original color remains.
 
@@ -91,7 +95,7 @@ Enter a name and choose **Save**. Your colors and lighting appear together at th
 <details>
 <summary>See the color controls and style name field</summary>
 
-![Style editor with three color swatches and a style name field beside the South Delta](docs/screenshots/style-editor.webp)
+![Style editor with three color swatches and a style name field beside the South Delta](screenshots/style-editor.webp)
 
 </details>
 
@@ -101,7 +105,7 @@ The preview shows loading stages and elapsed time. **Restart** appears after 10 
 
 ### Render progress
 
-The three steps above a running job show preparation, processing and finishing. Counts and percentages describe the named stage. Studio estimates the time for remaining tiles after enough examples have finished saving. It groups tiles by scene density, ignores reused tiles and accounts for overlapping work. You may see only elapsed time while it samples the first forest or coastline. Saving, building zoom levels and creating the overview stay visible afterward. Stages with no known total show activity and elapsed time. Extraction and navigation progress stays above the sidebar while you scroll.
+Extraction progress shows **Scene**, **Grass** and **Collision**. Other jobs show preparation, processing and finishing. Counts and percentages describe the named stage. Studio estimates the time for remaining tiles after enough examples have finished saving. It groups tiles by scene density, ignores reused tiles and accounts for overlapping work. You may see only elapsed time while it samples the first forest or coastline. Saving, building zoom levels and creating the overview stay visible afterward. Stages with no known total show activity and elapsed time. Extraction and navigation progress indicators stay above the sidebar while you scroll.
 
 ### Rendering while using the desktop
 
@@ -121,7 +125,7 @@ Studio uses separate default tile folders for changes in style, lighting, grass 
 
 The Dome's bright roof and the individual treetops around it show how depth works. Higher surfaces appear brighter. The dark winding line to the left is the river.
 
-![Studio displaying the Dome, forest canopy and river in a grayscale Gateway depth map with 16K selected](docs/screenshots/depth-map.webp)
+![Studio displaying the Dome, forest canopy and river in a grayscale Gateway depth map with 8K selected](screenshots/depth-map.webp)
 
 Each pixel records the first surface seen from directly above. Treetops, roofs, glass and water surfaces can hide the terrain. Cutouts in foliage let the surface below show through. The depth pass uses scene geometry and opacity masks without lighting or shadows. It requires a discrete GPU and does not use hardware ray tracing.
 
@@ -133,7 +137,19 @@ For other tools, the PNG `SurfaceDepth` text chunk holds JSON with `bounds_cm` (
 
 ## Building from source
 
-The Rust projects live in `viewer/`, `renderer/` and `navmesh/`. Studio and the renderer share lighting and style settings in `shared/`. Shaders live in `renderer/src/shaders/`. The C# extractor and its inspection tools live in `extractor/` and `extractor/diagnostics/`.
+| Location | Contents |
+| --- | --- |
+| `viewer/src/app/` | Desktop window, input, frame loop and background jobs |
+| `viewer/src/studio_ui/` | Start screen, workspace panels, shared controls and UI tests |
+| `viewer/src/canvas/` | Camera, GPU map drawing, overlays and viewer shader |
+| `viewer/src/tools_runner/` | Extraction queue, offline exports and navigation jobs |
+| `viewer/assets/` | Embedded SVG artwork |
+| `renderer/src/` | Renderer and its `shaders/` directory |
+| `shared/` | Lighting and styles shared by Studio and the renderer |
+| `navmesh/` | Navigation library, command line tools and readers |
+| `extractor/` | .NET project, application code in `src/`, inspection tools in `diagnostics/` and reference readers in `readers/` |
+| `scripts/` | Builds and portable packaging |
+| `docs/` | Guide and screenshots |
 
 ### 1. Set up the checkout
 
@@ -177,10 +193,13 @@ Run these examples from the project root after [building from source](#building-
 
 ### Extract scenes and export assets
 
+The command line keeps the individual passes available. Studio’s **Extract all** runs the following three commands in sequence.
+
 ```bash
 # 1. Extract binary scene cache + UE asset catalogs from game paks
 dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- extract --out extracted/gateway
 dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- export-grass-field --out extracted/gateway
+dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- extract-collision --out extracted/gateway_collision
 
 # 2. Convert extracted binaries to standard open formats (PNG, glTF 2.0 .glb / .obj, CSV/JSONL) - offline
 dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- export-open \
@@ -193,7 +212,7 @@ dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- export-open
 ```
 
 Other extraction options include `--no-grass`, `--mesh-format obj`, `--instance-format jsonl`, `--only landscape,textures`, `--coords gltf-meters|ue-meters|ue-cm`, or `--open-out <dir>` on `extract`.
-See [extractor/FORMAT.md](extractor/FORMAT.md) for the binary specification (`IMSH`, `ITEX`, `IGRF`, `ICLM`, landscape grids, instances) and zero-dependency reference readers in Python, JavaScript, and C/C++ under `extractor/readers/`.
+See [extractor/FORMAT.md](../extractor/FORMAT.md) for the binary specification (`IMSH`, `ITEX`, `IGRF`, `ICLM`, landscape grids, instances) and zero-dependency reference readers in Python, JavaScript, and C/C++ under `extractor/readers/`.
 
 ### Render images and map tiles
 
@@ -229,7 +248,7 @@ Other rendering options include `--preset reference|golden_hour|dramatic|overcas
 ### Build and export a navigation mesh
 
 ```bash
-# Extract UE5 Pawn collision geometry
+# Only if collision was not already extracted
 dotnet run -c Release --project extractor/IsleMapExtractor.csproj -- extract-collision --out extracted/gateway_collision
 
 # Optional: convert collision geometry to .glb/.obj + CSV (add --bounds ... --baked for a merged region)
@@ -253,4 +272,4 @@ mkdir -p exported/gateway_navmesh
   --from "120800,164200" --to "114800,108000" --json
 ```
 
-See [navmesh/FORMAT.md](navmesh/FORMAT.md) for the open binary specification (`INVM` v1) and zero-dependency reference readers in Python, JavaScript, and C/C++ under `navmesh/readers/`.
+See [navmesh/FORMAT.md](../navmesh/FORMAT.md) for the open binary specification (`INVM` v1) and zero-dependency reference readers in Python, JavaScript, and C/C++ under `navmesh/readers/`.

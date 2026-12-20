@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="360" viewBox="0 0 1000 360">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#206580"/><stop offset=".38" stop-color="#74b1ab"/>
+      <stop offset=".74" stop-color="#ffbc7e"/><stop offset="1" stop-color="#ff9060"/>
+    </linearGradient>
+    <radialGradient id="haze">
+      <stop stop-color="#fff2ad"/><stop offset=".42" stop-color="#ffcd80" stop-opacity=".83"/>
+      <stop offset="1" stop-color="#ffbc84" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="lagoon" x2=".12" y2="1">
+      <stop stop-color="#ffcc8b"/><stop offset=".18" stop-color="#8ebba4"/>
+      <stop offset=".62" stop-color="#30868a"/><stop offset="1" stop-color="#114961"/>
+    </linearGradient>
+    <linearGradient id="glint" x2="0" y2="1">
+      <stop stop-color="#ffffbe"/><stop offset="1" stop-color="#ff9763" stop-opacity=".12"/>
+    </linearGradient>
+    <linearGradient id="basalt" x2="0" y2="1">
+      <stop stop-color="#32596a"/><stop offset="1" stop-color="#669392"/>
+    </linearGradient>
+    <linearGradient id="jungle" x2=".15" y2="1">
+      <stop stop-color="#12616a"/><stop offset="1" stop-color="#063645"/>
+    </linearGradient>
+    <path id="glider" d="M-38-12Q-18-12-8-5L-2-1 1-2 4-5 4-2 14 0 4 1 0 4-5 3-12 5-9 1Q-22-9-38-12M0 0Q8-14 15-14L36-17 18-11Q11-8 5 1Z"/>
+    <path id="frond" d="M0 0Q12-57 67-74L52-64 59-65 43-54 53-56 36-45 44-48 28-35 35-38 21-27 27-29 14-17 17-18Z"/>
+    <g id="fern">
+      <use xlink:href="#frond" transform="rotate(-82) scale(.85)"/>
+      <use xlink:href="#frond" transform="rotate(-58) scale(.67)"/>
+      <use xlink:href="#frond" transform="rotate(-34) scale(.94)"/>
+      <use xlink:href="#frond" transform="rotate(-12) scale(.76)"/>
+      <use xlink:href="#frond" transform="rotate(14) scale(.83)"/>
+      <use xlink:href="#frond" transform="rotate(40) scale(.71)"/>
+    </g>
+    <path id="canopy" d="M0 0v-13q3-8 10-4 5-12 14-7 7-14 22-3 5-6 13-3 16-17 27-3 11-3 16 6 9-5 15 4 12-7 20 4 17-7 23 9 19-1 20 10Z"/>
+  </defs>
+
+  <path fill="url(#sky)" d="M0 0H1000V230H0Z"/>
+  <ellipse cx="500" cy="168" rx="474" ry="206" fill="url(#haze)"/>
+  <circle cx="498" cy="157" r="72" fill="#fff6c1"/>
+  <g fill="#ffe4b2" opacity=".75">
+    <path d="M0 52h105l24 6h62q15-10 42 6l88 5-85 2-79-3-44 2L0 66ZM172 82l63-3 31 4 87 1-46 4Z"/>
+    <path d="M578 72l105-7 35-1q26-16 51-9 4-11 24-8 18-18 44-7l19 7h144v12l-136-2-54 7-75-3-41 10Z"/>
+    <path d="M364 130l74-5 34 5 66 2-99 2ZM517 153l89-6 42 4-64 4Z"/>
+  </g>
+  <g fill="#214958">
+    <use xlink:href="#glider" transform="translate(533 62) rotate(-10) scale(.79)"/>
+    <use xlink:href="#glider" transform="translate(592 91) rotate(12) scale(.46)"/>
+    <use xlink:href="#glider" transform="translate(482 81) rotate(-13) scale(.31)"/>
+  </g>
+
+  <!-- Distant caldera and the sunlit ridges on its western flank. -->
+  <path fill="#df9273" d="M0 124l105 33 75-42 65 22 38-6 85 36 38 4 34 12 20 2 24 15 43 7 68-25 38-2 78-36 20 6 90-50 48 28 131-13v112H0Z"/>
+  <path fill="url(#basalt)" d="M415 224l86-12 38-12 38-20 20-4 35-21 29-11 34-24 27-29 8-1 12-12 8 4 18-1 9-5 12 17 12 6 32 34 13 3 27 19 59 11 68 19v42Z"/>
+  <path fill="#f5a571" d="M537 203l40-23 21-5 34-21 29-11 34-24 27-29 8-1 12-12 9 4 18-1 8-5-5 11-25 2-9 12-15 3-17 25-27 10-7 11-31 9-28 19Z"/>
+  <path fill="#46717b" d="M758 93l-37 57-54 24 44-26 26-33ZM781 104l18 34 39 24-28-22-13-23ZM756 123l-45 65 21-12Z"/>
+  <path fill="#476e74" d="M0 133l79-15 81 32 47 1 67 17 39-5 18 10 25 3 33 19 21 2 45 18 31 9H0Z"/>
+  <path fill="#28626b" d="M1000 97l-49 16-23 1-27 19-19 6-37 25-46 2-53 24-28-4-56 11-17 11-76 16h431Z"/>
+  <g fill="#28626b">
+    <use xlink:href="#canopy" transform="translate(693 205) scale(.91 .43)"/>
+    <use xlink:href="#canopy" transform="translate(843 170) rotate(-19) scale(1.2 .36)"/>
+  </g>
+
+  <!-- Sheltered bay. Broken glints lead toward the horizon. -->
+  <path fill="url(#lagoon)" d="M0 221h1000v139H0Z"/>
+  <path fill="url(#glint)" d="M396 221h226l-111 5 71 2-20 3-67 2 58 2-3 3-117 1 17-5-39-1 53-6ZM447 244l112-2 52 3-102 4-61-2ZM438 253h129l-33 5h-75ZM406 265l91-5 66 4-55 3ZM451 272h136l-53 5-54 1ZM392 283h73l15 4-83 1ZM473 287l110-4 26 3-118 6ZM428 300l83-3 50 3-116 6ZM378 315l104-5 41 3-68 4ZM493 321l108-4-26 7ZM419 336h117l-64 6Z"/>
+  <path fill="#ffe5a0" d="M285 232h106l-43 3ZM599 236h155l-96 2ZM336 251h67l-30 2ZM609 256h81l-49 3ZM399 276h47l-21 2ZM554 270h64l-22 2ZM504 282h38l-20 2Z"/>
+  <g fill="url(#jungle)">
+    <path d="M1000 140l-76 21-55 31-93 23-57 11-100 5 75 7 81-3 106 14h119Z"/>
+    <use xlink:href="#canopy" transform="translate(764 231) scale(1.28 .8)"/>
+    <use xlink:href="#canopy" transform="translate(867 206) rotate(-12) scale(1.2 .92)"/>
+    <use xlink:href="#canopy" transform="translate(685 232) scale(.64 .31)"/>
+    <path d="M0 146l175 28 69 22 78 7 83 23 44 3-104 5-56-4L0 266Z"/>
+    <use xlink:href="#canopy" transform="translate(237 220) scale(.96 .44)"/>
+  </g>
+  <path fill="#0d404e" d="M1000 200l-123 26-30 17-79 11-32 10-65 5 60 5 101-1 44 11 124 8Z"/>
+  <g fill="#0d404e">
+    <use xlink:href="#canopy" transform="translate(716 267) scale(.9 .51)"/>
+    <use xlink:href="#fern" transform="translate(898 240) rotate(-25) scale(.82)"/>
+    <use xlink:href="#fern" transform="translate(828 251) scale(.42)"/>
+  </g>
+
+  <!-- Forested headland on the near shore. -->
+  <g fill="#0d404e">
+    <path d="M0 160l81 15 64 19 49 7 42 17 62 13 23 9-40 5-95-3L0 261Z"/>
+    <use xlink:href="#canopy" transform="translate(12 169) rotate(15) scale(1.14 .74)"/>
+    <use xlink:href="#canopy" transform="translate(140 202) rotate(15) scale(.77 .51)"/>
+  </g>
+  <path fill="#082432" d="M0 204l54 16 60 9 55 11 42-5 17 3 28 6 67 6 23 7-5 14-28 4-6 15-14 5-19 34 38-4 79 35H0Z"/>
+  <path fill="#19515a" d="M267 248l55 4 19 6-35 4-20 12 10-15-49-6ZM274 282l19-8-13 13-6 24-26 17Z"/>
+  <g fill="#061f2a">
+    <path d="M1000 215q-37 16-72 56l-38 13-45 20-71 9-37 17-69 12-64 18h396ZM0 253l126 52 144 25 146 30H0Z"/>
+    <use xlink:href="#fern" transform="translate(45 258) scale(1.5)"/>
+    <use xlink:href="#fern" transform="translate(105 257) rotate(18) scale(.72)"/>
+    <use xlink:href="#fern" transform="translate(189 245) rotate(-8) scale(.54)"/>
+    <use xlink:href="#fern" transform="translate(231 248) rotate(22) scale(.34)"/>
+    <use xlink:href="#fern" transform="translate(961 298) rotate(-12) scale(1.84)"/>
+    <use xlink:href="#fern" transform="translate(850 327) scale(.91)"/>
+    <use xlink:href="#fern" transform="translate(754 341) scale(.52)"/>
+    <use xlink:href="#fern" transform="translate(314 354) scale(.49)"/>
+  </g>
+  <g fill="#12515a">
+    <use xlink:href="#fern" transform="translate(940 367) rotate(-12) scale(1.04)"/>
+    <use xlink:href="#fern" transform="translate(92 375) rotate(18) scale(1.27)"/>
+    <use xlink:href="#fern" transform="translate(166 366) scale(.64)"/>
+  </g>
+</svg>

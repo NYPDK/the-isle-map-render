@@ -78,7 +78,12 @@ pub(crate) fn steps(ui: &mut egui::Ui, action: &str, step: u8) {
     let width = (ui.available_width() - 8.) / 3.;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.;
-        for (index, label) in ["Prepare", action, "Finish"].into_iter().enumerate() {
+        let labels = if action == "Extract all" {
+            ["Scene", "Grass", "Collision"]
+        } else {
+            ["Prepare", action, "Finish"]
+        };
+        for (index, label) in labels.into_iter().enumerate() {
             let number = index as u8 + 1;
             let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 21.), egui::Sense::hover());
             let active = number == step;

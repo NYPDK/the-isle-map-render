@@ -13,9 +13,7 @@ pub enum BrowseTarget {
     ExtractorConfig,
     ExtractorInputDir,
     CollisionInput,
-    GrassScene,
     ExtractorOutDir,
-    CollisionOutDir,
     OpenSceneOutDir,
     OpenCollisionOutDir,
     NavSceneDir,
@@ -75,6 +73,20 @@ impl FileBrowserModal {
             replace: None,
             new_folder: None,
         }
+    }
+
+    pub(crate) fn open_map(&mut self, source: &crate::map_source::MapSource) {
+        let initial = if source.is_live_blueprint {
+            self.repo_root.join("output")
+        } else {
+            source.single_file.as_ref().unwrap_or(&source.root).clone()
+        };
+        self.open_for(
+            BrowseTarget::MapSource,
+            BrowseMode::Any,
+            "Open map folder or image",
+            &initial,
+        );
     }
 
     pub fn open_for(
@@ -160,48 +172,20 @@ impl FileBrowserModal {
     }
 
     fn selection(&self) -> Result<PathBuf, &'static str> {
-        use BrowseTarget::*;
         let target = self.target.as_ref().ok_or("Choose a location.")?;
-        let mut p = self.path();
-        if p.as_os_str().is_empty() {
-            return Err(target.guidance());
-        }
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if p.is_file()
-            && (matches!(target, MapSource)
-                && matches!(name, "render_manifest.json" | "pyramid_manifest.json")
-                || self.mode == BrowseMode::Directory && name == "manifest.json")
-        {
-            p.pop();
-        }
-        let valid = match target {
-            RenderSceneDir | NavSceneDir | ExtractorInputDir | GrassScene => {
-                crate::discovery::is_render_scene(&p)
+        target.validate(self.path(), &self.mode, &self.save_ext)
+    }
+
+    pub(crate) fn dropped_source(path: PathBuf) -> Option<(BrowseTarget, PathBuf)> {
+        for (target, mode) in [
+            (BrowseTarget::MapSource, BrowseMode::Any),
+            (BrowseTarget::RenderSceneDir, BrowseMode::Directory),
+        ] {
+            if let Ok(path) = target.validate(path.clone(), &mode, "") {
+                return Some((target, path));
             }
-            NavCollisionDir | CollisionInput => crate::discovery::is_collision_scene(&p),
-            MapSource if p.is_dir() => map_folder(&p),
-            NavExportOutFile => {
-                if p.is_dir() || p.file_name().is_none() {
-                    return Err(target.guidance());
-                }
-                if p.extension().is_none() {
-                    p.set_extension(&self.save_ext);
-                }
-                if !target.accepts_file(&p, &self.save_ext) {
-                    return Err("Use the extension shown for the selected format.");
-                }
-                return writable_destination(&p, true);
-            }
-            NavBuildOutDir | RenderOutDir | ExtractorOutDir | CollisionOutDir | OpenSceneOutDir
-            | OpenCollisionOutDir => {
-                return writable_destination(&p, false);
-            }
-            _ => p.is_file() && target.accepts_file(&p, &self.save_ext),
-        };
-        if !valid {
-            return Err(target.guidance());
         }
-        Ok(p)
+        None
     }
 
     pub fn scanning(&self) -> bool {
@@ -220,7 +204,6 @@ impl FileBrowserModal {
             BrowseTarget::NavBuildOutDir
                 | BrowseTarget::RenderOutDir
                 | BrowseTarget::ExtractorOutDir
-                | BrowseTarget::CollisionOutDir
                 | BrowseTarget::OpenSceneOutDir
                 | BrowseTarget::OpenCollisionOutDir
         ) || save;
@@ -470,7 +453,7 @@ impl FileBrowserModal {
                         .desired_width(f32::INFINITY)
                         .hint_text("Paste a path or enter a name here"),
                 );
-                if scanning && !self.selected_path.is_empty() {
+                if !self.selected_path.is_empty() {
                     edit.clone().on_hover_text(&self.selected_path);
                 }
                 if edit.changed() {
@@ -487,6 +470,8 @@ impl FileBrowserModal {
                     "Use selection"
                 } else if save {
                     "Use filename"
+                } else if target == BrowseTarget::MapSource {
+                    "Open map"
                 } else if self.mode == BrowseMode::Directory {
                     "Choose folder"
                 } else {
@@ -499,6 +484,7 @@ impl FileBrowserModal {
                     );
                 } else if let Err(reason) = result.as_ref() {
                     if !self.selected_path.is_empty()
+                        && path != self.current_dir
                         && (!path.is_dir() || self.mode != BrowseMode::File)
                     {
                         ui.colored_label(ui.visuals().warn_fg_color, *reason);
@@ -517,10 +503,13 @@ impl FileBrowserModal {
                     if enter && folder && result.is_err() {
                         nav = Some(path);
                     }
-                    confirm |= ui
-                        .add_enabled(result.is_ok(), egui::Button::new(label))
-                        .clicked()
-                        || enter;
+                    let button = if result.is_ok() {
+                        egui::Button::new(egui::RichText::new(label).color(crate::studio_ui::INK))
+                            .fill(crate::studio_ui::ACCENT)
+                    } else {
+                        egui::Button::new(label)
+                    };
+                    confirm |= ui.add_enabled(result.is_ok(), button).clicked() || enter;
                     cancel = ui.button("Cancel").clicked();
                     if confirm
                         && nav.is_none()
@@ -601,6 +590,55 @@ fn writable_destination(p: &Path, file: bool) -> Result<PathBuf, &'static str> {
 }
 
 impl BrowseTarget {
+    fn validate(
+        &self,
+        mut p: PathBuf,
+        mode: &BrowseMode,
+        save_ext: &str,
+    ) -> Result<PathBuf, &'static str> {
+        use BrowseTarget::*;
+        let target = self;
+        if p.as_os_str().is_empty() {
+            return Err(target.guidance());
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if p.is_file()
+            && (matches!(target, MapSource)
+                && matches!(name, "render_manifest.json" | "pyramid_manifest.json")
+                || *mode == BrowseMode::Directory && name == "manifest.json")
+        {
+            p.pop();
+        }
+        let valid = match target {
+            RenderSceneDir | NavSceneDir | ExtractorInputDir => {
+                crate::discovery::is_render_scene(&p)
+            }
+            NavCollisionDir | CollisionInput => crate::discovery::is_collision_scene(&p),
+            MapSource if p.is_dir() => map_folder(&p),
+            NavExportOutFile => {
+                if p.is_dir() || p.file_name().is_none() {
+                    return Err(target.guidance());
+                }
+                if p.extension().is_none() {
+                    p.set_extension(save_ext);
+                }
+                if !target.accepts_file(&p, save_ext) {
+                    return Err("Use the extension shown for the selected format.");
+                }
+                return writable_destination(&p, true);
+            }
+            NavBuildOutDir | RenderOutDir | ExtractorOutDir | OpenSceneOutDir
+            | OpenCollisionOutDir => {
+                return writable_destination(&p, false);
+            }
+            _ => p.is_file() && target.accepts_file(&p, save_ext),
+        };
+        if !valid {
+            return Err(target.guidance());
+        }
+        Ok(p)
+    }
+
     fn accepts_file(&self, p: &Path, save_ext: &str) -> bool {
         use BrowseTarget::*;
         let ext = p
@@ -624,8 +662,9 @@ impl BrowseTarget {
                     ext.is_empty() || ext == "bin"
                 }
             }
-            RenderSceneDir | ExtractorInputDir | NavSceneDir | GrassScene | NavCollisionDir
-            | CollisionInput => name == "manifest.json",
+            RenderSceneDir | ExtractorInputDir | NavSceneDir | NavCollisionDir | CollisionInput => {
+                name == "manifest.json"
+            }
             _ => false,
         }
     }
@@ -641,7 +680,7 @@ impl BrowseTarget {
             NavCollisionDir | CollisionInput => {
                 "Choose extracted collision data with meshes.bin and instances.bin."
             }
-            RenderSceneDir | ExtractorInputDir | NavSceneDir | GrassScene => {
+            RenderSceneDir | ExtractorInputDir | NavSceneDir => {
                 "Choose an extracted scene with a manifest and terrain heightmap."
             }
             _ => "Choose a destination folder or enter a new folder path.",

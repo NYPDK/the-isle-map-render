@@ -655,7 +655,7 @@ mod tests {
         let source =
             MapSource::blueprint_live(root.clone(), "test", 2, 64, "png", [0.; 2], [1.; 2]);
         let mut cache = TileCache::new(&device, source.clone(), 32, 1);
-        let _pipeline = crate::create_tile_pipeline(
+        let _pipeline = crate::canvas::create_tile_pipeline(
             &device,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             cache.tile_bind_group_layout(),

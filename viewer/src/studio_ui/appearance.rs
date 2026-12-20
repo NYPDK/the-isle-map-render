@@ -70,9 +70,15 @@ pub(super) fn controls(ui: &mut Ui, cfg: &mut RenderConfig) {
             }
         });
     }
+    if cfg.look.style.mode() == 0 && cfg.use_rt {
+        quality(ui, cfg);
+    }
     ui.horizontal(|ui| {
-        ui.checkbox(&mut cfg.live_preview, "Live preview")
-            .on_hover_text("Preview the center of the map while you adjust the style.");
+        ui.add_enabled(
+            crate::discovery::is_render_scene(&cfg.scene_dir) && cfg.renderer_bin.is_file(),
+            egui::Checkbox::new(&mut cfg.live_preview, "Live preview"),
+        )
+        .on_hover_text("Preview the center of the map while you adjust the style.");
         if lit {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.toggle_value(&mut cfg.edit_light, "Edit lighting");

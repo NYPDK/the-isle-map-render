@@ -306,12 +306,10 @@ impl BrowseTarget {
     fn matches_folder(&self, dir: &Path) -> bool {
         use BrowseTarget::*;
         match self {
-            RenderSceneDir | NavSceneDir | ExtractorInputDir | GrassScene | ExtractorOutDir => {
+            RenderSceneDir | NavSceneDir | ExtractorInputDir | ExtractorOutDir => {
                 crate::discovery::is_render_scene(dir)
             }
-            NavCollisionDir | CollisionInput | CollisionOutDir => {
-                crate::discovery::is_collision_scene(dir)
-            }
+            NavCollisionDir | CollisionInput => crate::discovery::is_collision_scene(dir),
             MapSource | RenderOutDir => super::map_folder(dir),
             NavBuildOutDir => NavSourceBin.verify(&dir.join("navmesh.bin")).is_ok(),
             OpenSceneOutDir => dir.join("open_export.json").is_file(),
